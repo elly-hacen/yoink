@@ -1,7 +1,118 @@
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::fs;
-use std::io;
-use thiserror::Error;
+use nix::sys::statvfs::statvfs;
+use crate::YoinkError;
 
+const BUFFER_SIZE: usize = 64 * 1024;  // 64KB
 
-pub fn copy_file(source: &Path, dest: &Path) -> Result<u64, CopyError> {}
+pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
+
+    // === VALIDATION ===
+
+    // 1. Source exists?
+    if !src.exists() {
+        return Err(YoinkError::NotFound { path: src.to_path_buf() });
+    }
+
+    // 2. Source is a file (not directory)?
+    if src.is_dir() {
+        return Err(YoinkError::NotAFile { directory: src.to_path_buf() });
+    }
+
+    // 3. Source is readable?
+    let src_file = match File::open(src) {
+        Ok(file) => file,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                return Err(YoinkError::PermissionDenied {
+                    path: src.to_path_buf(),
+                    operation: "read"
+                });
+            }
+            return Err(YoinkError::Io(e));
+        }
+    };
+
+    // 4. Get source size
+    let src_size = src_file.metadata()?.len();
+
+    // 5. Get dest parent directory
+    let parent = match dest.parent() {
+        Some(path) if path.as_os_str().is_empty() => Path::new("."),
+        Some(path) => path,
+        None => return Err(YoinkError::InvalidPath {
+            path: dest.to_string_lossy().to_string()
+        }),
+    };
+
+    // 6. Dest parent exists?
+    if !parent.exists() {
+        return Err(YoinkError::DestinationNotFound {
+            directory: parent.to_path_buf()
+        });
+    }
+
+    // 7. Dest file does NOT exist?
+    if dest.exists() {
+        return Err(YoinkError::DestinationExists {
+            src: src.to_path_buf(),
+            dest: dest.to_path_buf()
+        });
+    }
+
+    // 8. Dest dir is writable? (create dest file)
+    let dest_file = match File::create(dest) {
+        Ok(file) => file,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                return Err(YoinkError::DestinationReadOnly {
+                    destination: dest.to_path_buf()
+                });
+            }
+            return Err(YoinkError::Io(e));
+        }
+    };
+
+    // 9. Enough disk space?
+    let available_space = get_available_space(parent)?;
+    if available_space < src_size {
+        return Err(YoinkError::NotEnoughSpace {
+            required: src_size,
+            available: available_space
+        });
+    }
+
+    // === COPY OPERATION ===
+
+    let mut reader = BufReader::with_capacity(BUFFER_SIZE, src_file);
+    let mut writer = BufWriter::with_capacity(BUFFER_SIZE, dest_file);
+
+    let mut buffer = vec![0u8; BUFFER_SIZE];
+    let mut total_copied: u64 = 0;
+
+    loop {
+        let bytes_read = reader.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;  // EOF
+        }
+
+        writer.write_all(&buffer[..bytes_read])?;
+        total_copied += bytes_read as u64;
+    }
+
+    writer.flush()?;
+
+    Ok(total_copied)
+}
+
+fn get_available_space(path: &Path) -> Result<u64, YoinkError> {
+    match statvfs(path) {
+        Ok(stat) => {
+            Ok(stat.blocks_available() as u64 * stat.fragment_size() as u64)
+        },
+        Err(e) => Err(YoinkError::Io(
+            io::Error::new(io::ErrorKind::Other, e.to_string())
+        ))
+    }
+}
