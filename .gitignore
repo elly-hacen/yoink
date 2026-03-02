@@ -1,2 +1,4 @@
 /target
 .claude/
+tests/
+.DS_Store
