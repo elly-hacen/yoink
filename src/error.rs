@@ -2,6 +2,37 @@ use std::io;
 use std::path::PathBuf;
 use thiserror::Error;
 
+// ── CoW Error Types ──
+
+/// Structured CoW errors — specific enough to branch on, cacheable per dev_id
+#[derive(Debug, Clone)]
+pub enum CowError {
+    NotSupported,
+    PermissionDenied,
+    FileTypeUnsupported,
+    CrossSubvolume,
+    KernelRefused { errno: i32 },
+}
+
+/// Why CoW was not attempted — structured for branching and testing
+#[derive(Debug)]
+pub enum NotAttemptedReason {
+    DifferentVolume,
+    UnsupportedFs,
+    CachedFailure(CowError),
+}
+
+/// Result of cow_attempt() — returned by FsProbe::cow_attempt()
+/// Caller does NOT manage cache.
+#[derive(Debug)]
+pub enum CowResult {
+    Cloned,
+    NotAttempted(NotAttemptedReason),
+    Failed(CowError),
+}
+
+// ── Main Error Type ──
+
 #[derive(Error, Debug)]
 pub enum YoinkError {
     // Source Problems
@@ -41,23 +72,27 @@ pub enum YoinkError {
     #[error("Source '{src}' & destination '{dest}' on different volumes")]
     CrossDevice { src: PathBuf, dest: PathBuf },
 
-    // macOS specific errors
-    #[error("clonefile() failed for '{src}' -> '{dest}' (errno: {errno})")]
-    CloneFileFailed {
+    // CoW Errors
+    #[error("CoW clone failed for '{src}' -> '{dest}'")]
+    CoWCloneFailed {
         src: PathBuf,
         dest: PathBuf,
-        errno: i32,
+        error: CowError,
     },
 
-    #[error("copyfile() syscall failed for '{src}' -> '{dest}' (errno: {errno})")]
-    CopyFileFailed {
-        src: PathBuf,
-        dest: PathBuf,
-        errno: i32,
-    },
+    // Clipboard Errors
+    #[error("Clipboard is empty")]
+    ClipboardEmpty,
 
-    #[error("Failed to copy extended attributes/resource fork: '{path}'")]
-    ResourceForkError { path: PathBuf },
+    #[error("Clipboard item missing: {path}")]
+    ClipboardItemMissing { path: PathBuf },
+
+    #[error("Clipboard item modified since cut: {path}")]
+    ClipboardItemModified { path: PathBuf },
+
+    // Filesystem Detection
+    #[error("Failed to detect filesystem for: {path}")]
+    FilesystemDetectionFailed { path: PathBuf },
 
     // Operation Errors
     #[error("User cancelled the operation")]
@@ -75,16 +110,4 @@ pub enum YoinkError {
     // IO Wrapper
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
-}
-
-pub fn error_msg(errno: i32) -> &'static str {
-    match errno {
-        1 => "EPERM - Operation not permitted",
-        2 => "ENOENT - No such file or directory",
-        13 => "EACCES - Permission denied",
-        17 => "EEXIST - File exists",
-        18 => "EXDEV - Cross device link",
-        28 => "ENOSPC - No space left on device",
-        _ => "Unknown error",
-    }
 }
