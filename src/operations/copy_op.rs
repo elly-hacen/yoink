@@ -7,7 +7,7 @@ use std::path::Path;
 const BUFFER_SIZE: usize = 64 * 1024; // 64KB
 
 pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
-    // === VALIDATION ===
+    // VALIDATIONS
 
     // 1. Source exists?
     if !src.exists() {
