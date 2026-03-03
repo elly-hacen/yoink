@@ -1,5 +1,5 @@
 use super::{FsInfo, FsProbe};
-use crate::error::{CowError, CowResult, YoinkError};
+use crate::error::{CowError, CowResult, NotAttemptedReason, YoinkError};
 use nix::libc::{c_char, c_int};
 use nix::sys::statfs::statfs;
 use std::cell::RefCell;
@@ -10,14 +10,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-// ── clonefile FFI ──
+// clonefile FFI
 
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     unsafe fn clonefile(src: *const c_char, dest: *const c_char, flags: u32) -> c_int;
 }
 
-// ── MacOsProbe ──
+// MacOsProbe
 
 pub struct MacOsProbe {
     /// Negative-only cache: maps dev_id → CowError for failed devices.
@@ -71,26 +71,39 @@ impl FsProbe for MacOsProbe {
         }
     }
 
+    /// Try an instant CoW clone: detect filesystems, check cache, call clonefile().
+    /// Falls through gracefully so the caller can fall back to buffered copy.
     fn cow_attempt(&self, src: &Path, dest: &Path) -> CowResult {
-        // TODO: You implement this!
-        //
-        // The logic flow (from the architecture doc):
-        //
-        // 1. Detect both paths (call self.detect() on src and dest)
-        //    - If either fails, return CowResult::NotAttempted(UnsupportedFs)
-        //
-        // 2. Check if same volume (compare dev_id)
-        //    - If different, return CowResult::NotAttempted(DifferentVolume)
-        //
-        // 3. Check negative cache (self.cow_cache)
-        //    - If src dev_id is in cache, return CowResult::NotAttempted(CachedFailure(cached_error))
-        //
-        // 4. Attempt clonefile via self.try_clonefile(src, dest)
-        //    - Ok(()) → return CowResult::Cloned
-        //    - Err(cow_error) → insert into cache, return CowResult::Failed(cow_error)
-        //
-        // Remember: Success is NEVER cached. Only failures are cached per dev_id.
+        // Detect filesystem info for both paths (need dev_id for volume comparison)
+        let src_info = match self.detect(src) {
+            Ok(fsinfo) => fsinfo,
+            Err(_) => return CowResult::NotAttempted(NotAttemptedReason::UnsupportedFs),
+        };
 
-        todo!("Implement cow_attempt() — see comments above for guidance")
+        let dest_info = match self.detect(dest) {
+            Ok(fsinfo) => fsinfo,
+            Err(_) => return CowResult::NotAttempted(NotAttemptedReason::UnsupportedFs),
+        };
+
+        // CoW only works on the same volume — different devices can't share blocks
+        if src_info.dev_id != dest_info.dev_id {
+            return CowResult::NotAttempted(NotAttemptedReason::DifferentVolume);
+        }
+
+        // Skip syscall if this device already failed (e.g. FAT32 USB drive)
+        let cache = self.cow_cache.borrow();
+        if let Some(cached_error) = cache.get(&src_info.dev_id) {
+            return CowResult::NotAttempted(NotAttemptedReason::CachedFailure(cached_error.clone()));
+        }
+        drop(cache); // release immutable borrow before we might need borrow_mut
+
+        // Try clonefile() — instant on APFS, cache failure for next time
+        match self.try_clonefile(src, dest) {
+            Ok(()) => CowResult::Cloned,
+            Err(cow_error) => {
+                self.cow_cache.borrow_mut().insert(src_info.dev_id, cow_error.clone());
+                CowResult::Failed(cow_error)
+            }
+        }
     }
 }
