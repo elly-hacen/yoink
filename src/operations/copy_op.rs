@@ -2,14 +2,15 @@ use crate::create_probe;
 use crate::error::CowResult;
 use crate::{FsProbe, YoinkError};
 use nix::sys::statvfs::statvfs;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use walkdir::WalkDir;
 
 const BUFFER_SIZE: usize = 64 * 1024; // 64KB
 
 pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
-    // VALIDATIONS
+    // COMMON VALIDATIONS (run for both files and directories)
 
     // 1. Source exists?
     if !src.exists() {
@@ -18,14 +19,40 @@ pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
         });
     }
 
-    // 2. Source is a file (not directory)?
-    if src.is_dir() {
-        return Err(YoinkError::NotAFile {
-            directory: src.to_path_buf(),
+    // 2. Get dest parent directory
+    let parent = match dest.parent() {
+        Some(path) if path.as_os_str().is_empty() => Path::new("."),
+        Some(path) => path,
+        None => {
+            return Err(YoinkError::InvalidPath {
+                path: dest.to_string_lossy().to_string(),
+            });
+        }
+    };
+
+    // 3. Dest parent exists?
+    if !parent.exists() {
+        return Err(YoinkError::DestinationNotFound {
+            directory: parent.to_path_buf(),
         });
     }
 
-    // 3. Source is readable?
+    // 4. Dest does NOT exist?
+    if dest.exists() {
+        return Err(YoinkError::DestinationExists {
+            src: src.to_path_buf(),
+            dest: dest.to_path_buf(),
+        });
+    }
+
+    // Directory? Route to copy_dir (validations above already ran)
+    if src.is_dir() {
+        return copy_dir(src, dest);
+    }
+
+    // FILE-SPECIFIC from here down
+
+    // 5. Source is readable?
     let src_file = match File::open(src) {
         Ok(file) => file,
         Err(e) => {
@@ -39,34 +66,8 @@ pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
         }
     };
 
-    // 4. Get source size
+    // 6. Get source size
     let src_size = src_file.metadata()?.len();
-
-    // 5. Get dest parent directory
-    let parent = match dest.parent() {
-        Some(path) if path.as_os_str().is_empty() => Path::new("."),
-        Some(path) => path,
-        None => {
-            return Err(YoinkError::InvalidPath {
-                path: dest.to_string_lossy().to_string(),
-            });
-        }
-    };
-
-    // 6. Dest parent exists?
-    if !parent.exists() {
-        return Err(YoinkError::DestinationNotFound {
-            directory: parent.to_path_buf(),
-        });
-    }
-
-    // 7. Dest file does NOT exist?
-    if dest.exists() {
-        return Err(YoinkError::DestinationExists {
-            src: src.to_path_buf(),
-            dest: dest.to_path_buf(),
-        });
-    }
 
     let probe = create_probe();
     match probe.cow_attempt(src, dest) {
@@ -127,4 +128,21 @@ fn get_available_space(path: &Path) -> Result<u64, YoinkError> {
             e.to_string(),
         ))),
     }
+}
+
+fn copy_dir(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
+    fs::create_dir(dest)?;
+    let mut total: u64 = 0;
+
+    for entry in WalkDir::new(src) {
+        let entry = entry?;
+        let rel_path = entry.path().strip_prefix(src).unwrap();
+        let target = dest.join(rel_path);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(&target)?;
+        } else {
+            total += copy_file(entry.path(), &target)?;
+        }
+    }
+    Ok(total)
 }
