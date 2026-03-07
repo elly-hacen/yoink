@@ -61,7 +61,11 @@ fn do_copy(src: &Path, dest: &Path) {
 }
 
 fn do_move(src: &Path, dest: &Path) {
-    todo!("Move not yet implemented: {} -> {}", src.display(), dest.display());
+    todo!(
+        "Move not yet implemented: {} -> {}",
+        src.display(),
+        dest.display()
+    );
 }
 
 fn main() {
