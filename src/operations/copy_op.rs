@@ -1,4 +1,4 @@
-use crate::create_probe;
+use super::validate_file_op;
 use crate::error::CowResult;
 use crate::{FsProbe, YoinkError};
 use nix::sys::statvfs::statvfs;
@@ -9,50 +9,15 @@ use walkdir::WalkDir;
 
 const BUFFER_SIZE: usize = 64 * 1024; // 64KB
 
-pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
-    // COMMON VALIDATIONS (run for both files and directories)
+pub fn copy_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
+    let (dest, parent) = validate_file_op(src, dest)?;
 
-    // 1. Source exists?
-    if !src.exists() {
-        return Err(YoinkError::NotFound {
-            path: src.to_path_buf(),
-        });
-    }
-
-    // 2. Get dest parent directory
-    let parent = match dest.parent() {
-        Some(path) if path.as_os_str().is_empty() => Path::new("."),
-        Some(path) => path,
-        None => {
-            return Err(YoinkError::InvalidPath {
-                path: dest.to_string_lossy().to_string(),
-            });
-        }
-    };
-
-    // 3. Dest parent exists?
-    if !parent.exists() {
-        return Err(YoinkError::DestinationNotFound {
-            directory: parent.to_path_buf(),
-        });
-    }
-
-    // 4. Dest does NOT exist?
-    if dest.exists() {
-        return Err(YoinkError::DestinationExists {
-            src: src.to_path_buf(),
-            dest: dest.to_path_buf(),
-        });
-    }
-
-    // Directory? Route to copy_dir (validations above already ran)
+    // Directory? Route to copy_dir
     if src.is_dir() {
-        return copy_dir(src, dest);
+        return copy_dir(src, &dest, probe);
     }
 
-    // FILE-SPECIFIC from here down
-
-    // 5. Source is readable?
+    // Source is readable?
     let src_file = match File::open(src) {
         Ok(file) => file,
         Err(e) => {
@@ -66,22 +31,21 @@ pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
         }
     };
 
-    // 6. Get source size
+    // Get source size
     let src_size = src_file.metadata()?.len();
 
-    let probe = create_probe();
-    match probe.cow_attempt(src, dest) {
+    match probe.cow_attempt(src, &dest) {
         CowResult::Cloned => return Ok(src_size),
         _ => {}
     }
 
     // 8. Dest dir is writable? (create dest file)
-    let dest_file = match File::create(dest) {
+    let dest_file = match File::create(&dest) {
         Ok(file) => file,
         Err(e) => {
             if e.kind() == io::ErrorKind::PermissionDenied {
                 return Err(YoinkError::DestinationReadOnly {
-                    destination: dest.to_path_buf(),
+                    destination: dest.clone(),
                 });
             }
             return Err(YoinkError::Io(e));
@@ -89,7 +53,7 @@ pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
     };
 
     // 9. Enough disk space?
-    let available_space = get_available_space(parent)?;
+    let available_space = get_available_space(&parent)?;
     if available_space < src_size {
         return Err(YoinkError::NotEnoughSpace {
             required: src_size,
@@ -130,7 +94,7 @@ fn get_available_space(path: &Path) -> Result<u64, YoinkError> {
     }
 }
 
-fn copy_dir(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
+fn copy_dir(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
     fs::create_dir(dest)?;
     let mut total: u64 = 0;
 
@@ -141,7 +105,7 @@ fn copy_dir(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
         } else {
-            total += copy_file(entry.path(), &target)?;
+            total += copy_file(entry.path(), &target, probe)?;
         }
     }
     Ok(total)
