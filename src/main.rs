@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use yoink::{copy_file, move_file};
+use yoink::{FsProbe, copy_file, create_probe, move_file};
 
 // yoink cp/mv <src> <dest>
 #[derive(Parser)]
@@ -62,8 +62,8 @@ fn bin_name() -> String {
         .unwrap_or_else(|| "yoink".to_string())
 }
 
-fn do_copy(src: &Path, dest: &Path, human: bool) {
-    match copy_file(src, dest) {
+fn do_copy(src: &Path, dest: &Path, human: bool, probe: &dyn FsProbe) {
+    match copy_file(src, dest, probe) {
         Ok(bytes) => {
             let size = if human {
                 fmt_size(bytes)
@@ -76,16 +76,15 @@ fn do_copy(src: &Path, dest: &Path, human: bool) {
     }
 }
 
-fn do_move(src: &Path, dest: &Path, human: bool) {
-    match move_file(src, dest) {
-        Ok(0) => println!("Moved (renamed)"),
+fn do_move(src: &Path, dest: &Path, human: bool, probe: &dyn FsProbe) {
+    match move_file(src, dest, probe) {
         Ok(bytes) => {
             let size = if human {
                 fmt_size(bytes)
             } else {
                 format!("{} bytes", bytes)
             };
-            println!("Moved {} (cross-device)", size)
+            println!("Moved {}", size)
         }
         Err(e) => eprintln!("Error: {}", e),
     }
@@ -105,20 +104,19 @@ fn fmt_size(bytes: u64) -> String {
 }
 
 fn main() {
+
+    let probe = create_probe();
+
     match bin_name().as_str() {
-        "yy" => {
-            let args = ShortcutCli::parse();
-            do_copy(&args.src, &args.dest, args.human);
-        }
         "yx" => {
             let args = ShortcutCli::parse();
-            do_move(&args.src, &args.dest, args.human);
+            do_move(&args.src, &args.dest, args.human, &probe);
         }
         _ => {
             let cli = Cli::parse();
             match cli.command {
-                Commands::Cp { src, dest, human } => do_copy(&src, &dest, human),
-                Commands::Mv { src, dest, human } => do_move(&src, &dest, human),
+                Commands::Cp { src, dest, human } => do_copy(&src, &dest, human, &probe),
+                Commands::Mv { src, dest, human } => do_move(&src, &dest, human, &probe),
             }
         }
     }
