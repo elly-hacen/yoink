@@ -71,7 +71,7 @@ impl FsProbe for MacOsProbe {
         }
     }
 
-    /// Try an instant CoW clone: detect filesystems, check cache, call clonefile().
+    /// An instant CoW clone: detect filesystems, check cache, call clonefile().
     /// Falls through gracefully so the caller can fall back to buffered copy.
     fn cow_attempt(&self, src: &Path, dest: &Path) -> CowResult {
         // Detect filesystem info for both paths (need dev_id for volume comparison)
@@ -80,7 +80,9 @@ impl FsProbe for MacOsProbe {
             Err(_) => return CowResult::NotAttempted(NotAttemptedReason::UnsupportedFs),
         };
 
-        let dest_info = match self.detect(dest) {
+        // Detect dest's PARENT — dest doesn't exist yet
+        let dest_parent = dest.parent().unwrap_or(Path::new("."));
+        let dest_info = match self.detect(dest_parent) {
             Ok(fsinfo) => fsinfo,
             Err(_) => return CowResult::NotAttempted(NotAttemptedReason::UnsupportedFs),
         };
