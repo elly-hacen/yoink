@@ -93,7 +93,9 @@ impl FsProbe for MacOsProbe {
         // Skip syscall if this device already failed (e.g. FAT32 USB drive)
         let cache = self.cow_cache.borrow();
         if let Some(cached_error) = cache.get(&src_info.dev_id) {
-            return CowResult::NotAttempted(NotAttemptedReason::CachedFailure(cached_error.clone()));
+            return CowResult::NotAttempted(NotAttemptedReason::CachedFailure(
+                cached_error.clone(),
+            ));
         }
         drop(cache); // release immutable borrow before we might need borrow_mut
 
@@ -101,7 +103,9 @@ impl FsProbe for MacOsProbe {
         match self.try_clonefile(src, dest) {
             Ok(()) => CowResult::Cloned,
             Err(cow_error) => {
-                self.cow_cache.borrow_mut().insert(src_info.dev_id, cow_error.clone());
+                self.cow_cache
+                    .borrow_mut()
+                    .insert(src_info.dev_id, cow_error.clone());
                 CowResult::Failed(cow_error)
             }
         }

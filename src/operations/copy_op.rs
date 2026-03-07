@@ -1,4 +1,6 @@
-use crate::YoinkError;
+use crate::create_probe;
+use crate::error::CowResult;
+use crate::{FsProbe, YoinkError};
 use nix::sys::statvfs::statvfs;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -66,6 +68,12 @@ pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
         });
     }
 
+    let probe = create_probe();
+    match probe.cow_attempt(src, dest) {
+        CowResult::Cloned => return Ok(src_size),
+        _ => {}
+    }
+
     // 8. Dest dir is writable? (create dest file)
     let dest_file = match File::create(dest) {
         Ok(file) => file,
@@ -88,7 +96,7 @@ pub fn copy_file(src: &Path, dest: &Path) -> Result<u64, YoinkError> {
         });
     }
 
-    // === COPY OPERATION ===
+    // COPY OPERATION
 
     let mut reader = BufReader::with_capacity(BUFFER_SIZE, src_file);
     let mut writer = BufWriter::with_capacity(BUFFER_SIZE, dest_file);
