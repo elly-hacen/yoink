@@ -110,4 +110,7 @@ pub enum YoinkError {
     // IO Wrapper
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
+
+    #[error("Directory traversal error: {0}")]
+    WalkDir(#[from] walkdir::Error),
 }
