@@ -1,16 +1,20 @@
 use super::copy_op::copy_file;
-use super::validate_file_op;
+use super::{scan_dir_size, validate_file_op};
 use crate::{FsProbe, YoinkError};
-use nix::libc::EXDEV; // 18
+use nix::libc::EXDEV;
 use std::{fs, path::Path};
 
 pub fn move_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
     let (dest, _parent) = validate_file_op(src, dest)?;
 
-    let src_size = fs::metadata(src)?.len();
-
     match fs::rename(src, &dest) {
-        Ok(()) => Ok(src_size),
+        Ok(()) => {
+            if dest.is_dir() {
+                Ok(scan_dir_size(&dest)?)
+            } else {
+                Ok(fs::metadata(&dest)?.len())
+            }
+        }
         Err(e) => {
             if e.raw_os_error() == Some(EXDEV) {
                 // EXDEV: cross-device - fallback to copy + delete
