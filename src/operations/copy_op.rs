@@ -1,6 +1,8 @@
-use super::validate_file_op;
+use super::progress::byte_progress_bar;
+use super::{scan_dir_size, validate_file_op};
 use crate::error::CowResult;
 use crate::{FsProbe, YoinkError};
+use indicatif::ProgressBar;
 use nix::sys::statvfs::statvfs;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -10,6 +12,15 @@ use walkdir::WalkDir;
 const BUFFER_SIZE: usize = 64 * 1024; // 64KB
 
 pub fn copy_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
+    copy_file_with_pb(src, dest, probe, None)
+}
+
+fn copy_file_with_pb(
+    src: &Path,
+    dest: &Path,
+    probe: &dyn FsProbe,
+    pb: Option<&ProgressBar>,
+) -> Result<u64, YoinkError> {
     let (dest, parent) = validate_file_op(src, dest)?;
 
     // Directory? Route to copy_dir
@@ -35,11 +46,15 @@ pub fn copy_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, Yo
     let src_size = src_file.metadata()?.len();
 
     match probe.cow_attempt(src, &dest) {
-        CowResult::Cloned => return Ok(src_size),
+        CowResult::Cloned => {
+            if let Some(bar) = pb {
+                bar.inc(src_size);
+            }
+            return Ok(src_size);
+        }
         _ => {}
     }
 
-    // 8. Dest dir is writable? (create dest file)
     let dest_file = match File::create(&dest) {
         Ok(file) => file,
         Err(e) => {
@@ -63,6 +78,16 @@ pub fn copy_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, Yo
 
     // COPY OPERATION
 
+    // Create a file-level bar only if no parent bar was passed (single file copy)
+    let own_pb = if pb.is_none() {
+        let bar = byte_progress_bar(src_size);
+        bar.set_message(src.file_name().unwrap_or_default().to_string_lossy().to_string());
+        Some(bar)
+    } else {
+        None
+    };
+    let active_pb = pb.or(own_pb.as_ref());
+
     let mut reader = BufReader::with_capacity(BUFFER_SIZE, src_file);
     let mut writer = BufWriter::with_capacity(BUFFER_SIZE, dest_file);
 
@@ -77,9 +102,17 @@ pub fn copy_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, Yo
 
         writer.write_all(&buffer[..bytes_read])?;
         total_copied += bytes_read as u64;
+
+        if let Some(bar) = active_pb {
+            bar.inc(bytes_read as u64);
+        }
     }
 
     writer.flush()?;
+
+    if let Some(bar) = own_pb {
+        bar.finish_and_clear();
+    }
 
     Ok(total_copied)
 }
@@ -95,6 +128,13 @@ fn get_available_space(path: &Path) -> Result<u64, YoinkError> {
 }
 
 fn copy_dir(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
+    // Phase 1: pre-walk to get total size for the progress bar
+    let total_bytes = scan_dir_size(src)?;
+
+    // Phase 2: copy with progress bar
+    let pb = byte_progress_bar(total_bytes);
+    pb.set_message(src.file_name().unwrap_or_default().to_string_lossy().to_string());
+
     fs::create_dir(dest)?;
     let mut total: u64 = 0;
 
@@ -105,8 +145,10 @@ fn copy_dir(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkEr
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target)?;
         } else {
-            total += copy_file(entry.path(), &target, probe)?;
+            total += copy_file_with_pb(entry.path(), &target, probe, Some(&pb))?;
         }
     }
+
+    pb.finish_and_clear();
     Ok(total)
 }
