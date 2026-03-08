@@ -20,7 +20,11 @@ enum Commands {
         /// Destination file path
         dest: PathBuf,
 
-        #[arg(short = 'H', long = "human", help = "Show size in human-readable format (KB, MB, GB)")]
+        #[arg(
+            short = 'H',
+            long = "human",
+            help = "Show size in human-readable format (KB, MB, GB)"
+        )]
         human: bool,
     },
 
@@ -32,7 +36,11 @@ enum Commands {
         /// Destination file path
         dest: PathBuf,
 
-        #[arg(short = 'H', long = "human", help = "Show size in human-readable format (KB, MB, GB)")]
+        #[arg(
+            short = 'H',
+            long = "human",
+            help = "Show size in human-readable format (KB, MB, GB)"
+        )]
         human: bool,
     },
 }
@@ -104,7 +112,6 @@ fn fmt_size(bytes: u64) -> String {
 }
 
 fn main() {
-
     let probe = create_probe();
 
     match bin_name().as_str() {
