@@ -1,5 +1,7 @@
 use crate::YoinkError;
+use progress::scan_spinner;
 use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
 
 pub mod copy_op;
 pub mod move_op;
@@ -51,6 +53,26 @@ pub fn validate_file_op(src: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), Y
     }
 
     Ok((dest, parent))
+}
+
+/// Walk a directory and sum all file sizes, showing a spinner.
+pub fn scan_dir_size(dir: &Path) -> Result<u64, YoinkError> {
+    let dir_name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let spinner = scan_spinner(&format!("Scanning {}...", dir_name));
+    let mut total: u64 = 0;
+    let mut file_count: u64 = 0;
+    for entry in WalkDir::new(dir) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            file_count += 1;
+            if file_count % 10_000 == 0 {
+                spinner.set_message(format!("Scanning {}... {} files", dir_name, file_count));
+            }
+        }
+    }
+    spinner.finish_and_clear();
+    Ok(total)
 }
 
 fn resolve_dest_parent(dest: &Path) -> Result<PathBuf, YoinkError> {
