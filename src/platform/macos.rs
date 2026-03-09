@@ -10,8 +10,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-// clonefile FFI
 
+
+// clonefile FFI
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     unsafe fn clonefile(src: *const c_char, dest: *const c_char, flags: u32) -> c_int;
