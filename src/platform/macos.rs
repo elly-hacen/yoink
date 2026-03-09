@@ -3,7 +3,6 @@ use crate::error::{CowError, CowResult, NotAttemptedReason, YoinkError};
 use nix::libc::{ENOTSUP, EPERM};
 use nix::libc::{c_char, c_int};
 use nix::sys::statfs::statfs;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::metadata;
@@ -22,14 +21,14 @@ unsafe extern "C" {
 
 pub struct MacOsProbe {
     /// Negative-only cache: maps dev_id → CowError for failed devices.
-    cow_cache: RefCell<HashMap<u64, CowError>>,
+    cow_cache: RwLock<HashMap<u64, CowError>>,
     fs_cache: RwLock<HashMap<PathBuf, FsInfo>>,
 }
 
 impl MacOsProbe {
     pub fn new() -> Self {
         Self {
-            cow_cache: RefCell::new(HashMap::new()),
+            cow_cache: RwLock::new(HashMap::new()),
             fs_cache: RwLock::new(HashMap::new()),
         }
     }
@@ -108,20 +107,19 @@ impl FsProbe for MacOsProbe {
         }
 
         // Skip syscall if this device already failed (e.g. FAT32 USB drive)
-        let cache = self.cow_cache.borrow();
-        if let Some(cached_error) = cache.get(&src_info.dev_id) {
+        if let Some(cached_error) = self.cow_cache.read().unwrap().get(&src_info.dev_id) {
             return CowResult::NotAttempted(NotAttemptedReason::CachedFailure(
                 cached_error.clone(),
             ));
         }
-        drop(cache); // release immutable borrow before we might need borrow_mut
-
-        // Try clonefile() — instant on APFS, cache failure for next time
+        
+        // clonefile() — instant on APFS, cache failure for next time
         match self.try_clonefile(src, dest) {
             Ok(()) => CowResult::Cloned,
             Err(cow_error) => {
                 self.cow_cache
-                    .borrow_mut()
+                    .write()
+                    .unwrap()
                     .insert(src_info.dev_id, cow_error.clone());
                 CowResult::Failed(cow_error)
             }
