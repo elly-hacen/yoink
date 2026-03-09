@@ -36,7 +36,6 @@ pub fn validate_file_op(
             let dir_path = dest.to_path_buf();
             if parents {
                 fs::create_dir_all(&dir_path)?;
-                eprintln!("\x1b[33mWarning:\x1b[0m created '{}'", dir_path.display());
             } else {
                 return Err(YoinkError::ParentNotFound {
                     directory: dir_path,
