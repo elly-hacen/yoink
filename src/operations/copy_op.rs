@@ -6,10 +6,17 @@ use indicatif::ProgressBar;
 use nix::sys::statvfs::statvfs;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{PathBuf, Path};
 use walkdir::WalkDir;
 
 const BUFFER_SIZE: usize = 256 * 1024; // 256KB — reduces syscall overhead for large files
+
+struct DirEntry {
+    path: PathBuf,
+    rel_path: PathBuf,
+    size: u64,
+    is_dir: bool,
+}
 
 pub fn copy_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
     copy_file_with_pb(src, dest, probe, None)
@@ -130,27 +137,41 @@ fn get_available_space(path: &Path) -> Result<u64, YoinkError> {
 }
 
 fn copy_dir(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
-    // Phase 1: pre-walk to get total size for the progress bar
-    let total_bytes = scan_dir_size(src)?;
+  
+    let entries: Vec<DirEntry> = WalkDir::new(src)
+    .into_iter()
+    .filter_map(|e| e.ok())
+    .map(|e| {
+        let rel_path = e.path().strip_prefix(src).unwrap().to_path_buf();
+        let is_dir = e.file_type().is_dir();
+        let size = if is_dir { 0 } else {e.metadata().map(|m| m.len()).unwrap_or(0)};
+        DirEntry {
+            path: e.into_path(),
+            rel_path,
+            size,
+            is_dir,
+        }
+    }).collect();
 
-    // Phase 2: copy with progress bar
+    fs::create_dir(dest)?;
+
+    let mut copied: u64 = 0;
+
+    let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+
+    // copy with progress bar
     let pb = byte_progress_bar(total_bytes);
     pb.set_message(src.file_name().unwrap_or_default().to_string_lossy().to_string());
 
-    fs::create_dir(dest)?;
-    let mut total: u64 = 0;
-
-    for entry in WalkDir::new(src) {
-        let entry = entry?;
-        let rel_path = entry.path().strip_prefix(src).unwrap();
-        let target = dest.join(rel_path);
-        if entry.file_type().is_dir() {
+    for entry in &entries {
+        let target = dest.join(&entry.rel_path);
+        if entry.is_dir {
             fs::create_dir_all(&target)?;
         } else {
-            total += copy_file_with_pb(entry.path(), &target, probe, Some(&pb))?;
+            copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb))?;
         }
     }
 
     pb.finish_and_clear();
-    Ok(total)
+    Ok(copied)
 }
