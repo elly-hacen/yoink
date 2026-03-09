@@ -9,7 +9,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use walkdir::WalkDir;
 
-const BUFFER_SIZE: usize = 64 * 1024; // 64KB
+const BUFFER_SIZE: usize = 256 * 1024; // 256KB — reduces syscall overhead for large files
 
 pub fn copy_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
     copy_file_with_pb(src, dest, probe, None)
@@ -55,6 +55,16 @@ fn copy_file_with_pb(
         _ => {}
     }
 
+    // Enough disk space?
+    let available_space = get_available_space(&parent)?;
+    if available_space < src_size {
+        return Err(YoinkError::NotEnoughSpace {
+            required: src_size,
+            available: available_space,
+        });
+    }
+
+
     let dest_file = match File::create(&dest) {
         Ok(file) => file,
         Err(e) => {
@@ -67,14 +77,6 @@ fn copy_file_with_pb(
         }
     };
 
-    // 9. Enough disk space?
-    let available_space = get_available_space(&parent)?;
-    if available_space < src_size {
-        return Err(YoinkError::NotEnoughSpace {
-            required: src_size,
-            available: available_space,
-        });
-    }
 
     // COPY OPERATION
 
