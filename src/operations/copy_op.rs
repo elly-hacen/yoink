@@ -6,7 +6,7 @@ use indicatif::ProgressBar;
 use nix::sys::statvfs::statvfs;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{PathBuf, Path};
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 // 256KB — reduces syscall overhead for large files
@@ -19,8 +19,13 @@ struct DirEntry {
     is_dir: bool,
 }
 
-pub fn copy_file(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
-    copy_file_with_pb(src, dest, probe, None)
+pub fn copy_file(
+    src: &Path,
+    dest: &Path,
+    probe: &dyn FsProbe,
+    parents: bool,
+) -> Result<u64, YoinkError> {
+    copy_file_with_pb(src, dest, probe, None, parents)
 }
 
 fn copy_file_with_pb(
@@ -28,12 +33,13 @@ fn copy_file_with_pb(
     dest: &Path,
     probe: &dyn FsProbe,
     pb: Option<&ProgressBar>,
+    parents: bool,
 ) -> Result<u64, YoinkError> {
-    let (dest, parent) = validate_file_op(src, dest)?;
+    let (dest, parent) = validate_file_op(src, dest, parents)?;
 
     // Directory? Route to copy_dir
     if src.is_dir() {
-        return copy_dir(src, &dest, probe);
+        return copy_dir(src, &dest, probe, parents);
     }
 
     // Source is readable?
@@ -72,7 +78,6 @@ fn copy_file_with_pb(
         });
     }
 
-
     let dest_file = match File::create(&dest) {
         Ok(file) => file,
         Err(e) => {
@@ -85,13 +90,17 @@ fn copy_file_with_pb(
         }
     };
 
-
     // COPY OPERATION
 
     // Create a file-level bar only if no parent bar was passed (single file copy)
     let own_pb = if pb.is_none() {
         let bar = byte_progress_bar(src_size);
-        bar.set_message(src.file_name().unwrap_or_default().to_string_lossy().to_string());
+        bar.set_message(
+            src.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+        );
         Some(bar)
     } else {
         None
@@ -139,22 +148,31 @@ fn get_available_space(path: &Path) -> Result<u64, YoinkError> {
     }
 }
 
-fn copy_dir(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkError> {
-  
+fn copy_dir(
+    src: &Path,
+    dest: &Path,
+    probe: &dyn FsProbe,
+    _parents: bool,
+) -> Result<u64, YoinkError> {
     let entries: Vec<DirEntry> = WalkDir::new(src)
-    .into_iter()
-    .filter_map(|e| e.ok())
-    .map(|e| {
-        let rel_path = e.path().strip_prefix(src).unwrap().to_path_buf();
-        let is_dir = e.file_type().is_dir();
-        let size = if is_dir { 0 } else {e.metadata().map(|m| m.len()).unwrap_or(0)};
-        DirEntry {
-            path: e.into_path(),
-            rel_path,
-            size,
-            is_dir,
-        }
-    }).collect();
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .map(|e| {
+            let rel_path = e.path().strip_prefix(src).unwrap().to_path_buf();
+            let is_dir = e.file_type().is_dir();
+            let size = if is_dir {
+                0
+            } else {
+                e.metadata().map(|m| m.len()).unwrap_or(0)
+            };
+            DirEntry {
+                path: e.into_path(),
+                rel_path,
+                size,
+                is_dir,
+            }
+        })
+        .collect();
 
     fs::create_dir(dest)?;
 
@@ -164,14 +182,19 @@ fn copy_dir(src: &Path, dest: &Path, probe: &dyn FsProbe) -> Result<u64, YoinkEr
 
     // copy with progress bar
     let pb = byte_progress_bar(total_bytes);
-    pb.set_message(src.file_name().unwrap_or_default().to_string_lossy().to_string());
+    pb.set_message(
+        src.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
+    );
 
     for entry in &entries {
         let target = dest.join(&entry.rel_path);
         if entry.is_dir {
             fs::create_dir_all(&target)?;
         } else {
-            copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb))?;
+            copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb), false)?;
         }
     }
 

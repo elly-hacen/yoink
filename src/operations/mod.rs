@@ -1,6 +1,9 @@
 use crate::YoinkError;
 use progress::scan_spinner;
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use walkdir::WalkDir;
 
 pub mod copy_op;
@@ -9,9 +12,37 @@ pub mod progress;
 
 /// Shared validation for both copy and move operations.
 /// Returns (resolved_dest, parent_dir) on success.
-pub fn validate_file_op(src: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), YoinkError> {
-    // 0. If dest is an existing directory, append src's filename
-    let dest = if dest.is_dir() {
+pub fn validate_file_op(
+    src: &Path,
+    dest: &Path,
+    parents: bool,
+) -> Result<(PathBuf, PathBuf), YoinkError> {
+    
+    if !src.exists() {
+        return Err(YoinkError::NotFound {
+            path: src.to_path_buf(),
+        });
+    }
+
+    // dest ends with "/" or is an existing dir -> treat as directory
+    let has_slash = dest.is_dir()
+        || dest
+            .as_os_str()
+            .to_string_lossy()
+            .ends_with(std::path::MAIN_SEPARATOR);
+
+    let dest = if has_slash {
+        if !dest.is_dir() {
+            let dir_path = dest.to_path_buf();
+            if parents {
+                fs::create_dir_all(&dir_path)?;
+                eprintln!("\x1b[33mWarning:\x1b[0m created '{}'", dir_path.display());
+            } else {
+                return Err(YoinkError::ParentNotFound {
+                    directory: dir_path,
+                });
+            }
+        }
         let filename = src.file_name().ok_or(YoinkError::InvalidPath {
             path: src.to_string_lossy().to_string(),
         })?;
@@ -37,11 +68,20 @@ pub fn validate_file_op(src: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), Y
     // 3. Resolve dest parent
     let parent = resolve_dest_parent(&dest)?;
 
-    // 4. Parent exists?
-    if !parent.exists() {
-        return Err(YoinkError::DestinationNotFound {
-            directory: parent.clone(),
+    // 4. Parent exists and is a directory?
+    if parent.exists() && !parent.is_dir() {
+        return Err(YoinkError::NotADirectory {
+            file: parent.clone(),
         });
+    }
+    if !parent.exists() {
+        if parents {
+            fs::create_dir_all(&parent)?;
+        } else {
+            return Err(YoinkError::ParentNotFound {
+                directory: parent.clone(),
+            });
+        };
     }
 
     // 5. Dest doesn't already exist?
@@ -57,7 +97,12 @@ pub fn validate_file_op(src: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), Y
 
 /// Walk a directory and sum all file sizes, showing a spinner.
 pub fn scan_dir_size(dir: &Path) -> Result<u64, YoinkError> {
-    let dir_name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let dir_name = dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+
     let spinner = scan_spinner(&format!("Scanning {}...", dir_name));
     let mut total: u64 = 0;
     let mut file_count: u64 = 0;

@@ -55,6 +55,9 @@ pub enum YoinkError {
     #[error("Parent directory '{directory}' doesn't exist")]
     DestinationNotFound { directory: PathBuf },
 
+    #[error("'{directory}' doesn't exist, pass --parents (-p) to create it")]
+    ParentNotFound { directory: PathBuf },
+
     #[error("Can't write to destination {destination}")]
     DestinationReadOnly { destination: PathBuf },
 

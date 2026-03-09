@@ -11,7 +11,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-
 // clonefile FFI
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
@@ -113,7 +112,7 @@ impl FsProbe for MacOsProbe {
                 cached_error.clone(),
             ));
         }
-        
+
         // clonefile() — instant on APFS, cache failure for next time
         match self.try_clonefile(src, dest) {
             Ok(()) => CowResult::Cloned,

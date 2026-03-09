@@ -20,12 +20,13 @@ enum Commands {
         /// Destination file path
         dest: PathBuf,
 
-        #[arg(
-            short = 'H',
-            long = "human",
-            help = "Show size in human-readable format (KB, MB, GB)"
-        )]
+        // Show size in human-readable format (KB, MB, GB)
+        #[arg(short = 'H', long = "human")]
         human: bool,
+
+        // Create parent directories if they don't exist
+        #[arg(short = 'p', long = "parents")]
+        parents: bool,
     },
 
     /// Move a file from source to destination
@@ -36,12 +37,13 @@ enum Commands {
         /// Destination file path
         dest: PathBuf,
 
-        #[arg(
-            short = 'H',
-            long = "human",
-            help = "Show size in human-readable format (KB, MB, GB)"
-        )]
+        // Show size in human-readable format (KB, MB, GB)
+        #[arg(short = 'H', long = "human")]
         human: bool,
+
+        // Create parent directories if they don't exist
+        #[arg(short = 'p', long = "parents")]
+        parents: bool,
     },
 }
 
@@ -57,6 +59,9 @@ struct ShortcutCli {
 
     #[arg(short = 'H', long = "human")]
     human: bool,
+
+    #[arg(short = 'p', long = "parents")]
+    parents: bool,
 }
 
 fn bin_name() -> String {
@@ -70,8 +75,8 @@ fn bin_name() -> String {
         .unwrap_or_else(|| "yoink".to_string())
 }
 
-fn do_copy(src: &Path, dest: &Path, human: bool, probe: &dyn FsProbe) {
-    match copy_file(src, dest, probe) {
+fn do_copy(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsProbe) {
+    match copy_file(src, dest, probe, parents) {
         Ok(bytes) => {
             let size = if human {
                 fmt_size(bytes)
@@ -84,8 +89,8 @@ fn do_copy(src: &Path, dest: &Path, human: bool, probe: &dyn FsProbe) {
     }
 }
 
-fn do_move(src: &Path, dest: &Path, human: bool, probe: &dyn FsProbe) {
-    match move_file(src, dest, probe) {
+fn do_move(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsProbe) {
+    match move_file(src, dest, probe, parents) {
         Ok(bytes) => {
             let size = if human {
                 fmt_size(bytes)
@@ -117,13 +122,23 @@ fn main() {
     match bin_name().as_str() {
         "yx" => {
             let args = ShortcutCli::parse();
-            do_move(&args.src, &args.dest, args.human, &probe);
+            do_move(&args.src, &args.dest, args.human, args.parents, &probe);
         }
         _ => {
             let cli = Cli::parse();
             match cli.command {
-                Commands::Cp { src, dest, human } => do_copy(&src, &dest, human, &probe),
-                Commands::Mv { src, dest, human } => do_move(&src, &dest, human, &probe),
+                Commands::Cp {
+                    src,
+                    dest,
+                    human,
+                    parents,
+                } => do_copy(&src, &dest, human, parents, &probe),
+                Commands::Mv {
+                    src,
+                    dest,
+                    human,
+                    parents,
+                } => do_move(&src, &dest, human, parents, &probe),
             }
         }
     }
