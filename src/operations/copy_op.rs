@@ -1,5 +1,5 @@
 use super::progress::byte_progress_bar;
-use super::{scan_dir_size, validate_file_op};
+use super::validate_file_op;
 use crate::error::CowResult;
 use crate::{FsProbe, YoinkError};
 use indicatif::ProgressBar;
@@ -9,7 +9,8 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{PathBuf, Path};
 use walkdir::WalkDir;
 
-const BUFFER_SIZE: usize = 256 * 1024; // 256KB — reduces syscall overhead for large files
+// 256KB — reduces syscall overhead for large files
+const BUFFER_SIZE: usize = 256 * 1024;
 
 struct DirEntry {
     path: PathBuf,
@@ -49,8 +50,8 @@ fn copy_file_with_pb(
         }
     };
 
-    // Get source size
-    let src_size = src_file.metadata()?.len();
+    let src_meta = src_file.metadata()?;
+    let src_size = src_meta.len();
 
     match probe.cow_attempt(src, &dest) {
         CowResult::Cloned => {
@@ -118,6 +119,8 @@ fn copy_file_with_pb(
     }
 
     writer.flush()?;
+
+    fs::set_permissions(&dest, src_meta.permissions())?;
 
     if let Some(bar) = own_pb {
         bar.finish_and_clear();
