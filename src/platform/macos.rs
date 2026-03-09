@@ -20,7 +20,7 @@ unsafe extern "C" {
 // MacOsProbe
 
 pub struct MacOsProbe {
-    /// Negative-only cache: maps dev_id → CowError for failed devices.
+    /// Negative-only cache: maps dev_id -> CowError for failed devices.
     cow_cache: RwLock<HashMap<u64, CowError>>,
     fs_cache: RwLock<HashMap<PathBuf, FsInfo>>,
 }
