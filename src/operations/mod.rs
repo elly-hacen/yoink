@@ -17,7 +17,6 @@ pub fn validate_file_op(
     dest: &Path,
     parents: bool,
 ) -> Result<(PathBuf, PathBuf), YoinkError> {
-    
     if !src.exists() {
         return Err(YoinkError::NotFound {
             path: src.to_path_buf(),
