@@ -138,7 +138,7 @@ const COPYFILE_ALL: u32 = 0x0F; // DATA | STAT | XATTR | ACL
 const COPYFILE_STATE_STATUS_CB: u32 = 6;
 const COPYFILE_STATE_STATUS_CTX: u32 = 7;
 const COPYFILE_STATE_COPIED: u32 = 8;
-const COPYFILE_COPY_DATA: c_int = 3;
+const COPYFILE_COPY_DATA: c_int = 4;
 const COPYFILE_PROGRESS: c_int = 4;
 const COPYFILE_CONTINUE: c_int = 0;
 
@@ -190,17 +190,25 @@ pub fn kernal_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) ->
             last_reported: 0,
         };
 
-        copyfile_state_set(
+        if copyfile_state_set(
             state,
             COPYFILE_STATE_STATUS_CB,
             fcopy_progress_db as *const c_void,
-        );
+        ) != 0
+        {
+            copyfile_state_free(state);
+            return Err(io::Error::last_os_error());
+        }
 
-        copyfile_state_set(
+        if copyfile_state_set(
             state,
             COPYFILE_STATE_STATUS_CTX,
             &mut ctx as *mut KernelCopyCtx as *const c_void,
-        );
+        ) != 0
+        {
+            copyfile_state_free(state);
+            return Err(io::Error::last_os_error());
+        }
 
         let result = fcopyfile(src.as_raw_fd(), dest.as_raw_fd(), state, COPYFILE_ALL);
 
