@@ -76,4 +76,12 @@ pub fn kernal_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) ->
             "not yet implemented",
         ))
     }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported platform",
+        ))
+    }
 }
