@@ -55,10 +55,10 @@ pub fn create_probe() -> impl FsProbe {
     }
 }
 
-pub fn kernal_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
+pub fn kernel_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
     #[cfg(target_os = "macos")]
     {
-        macos::kernal_copy(src, dest, on_progress)
+        macos::kernel_copy(src, dest, on_progress)
     }
 
     #[cfg(target_os = "linux")]
