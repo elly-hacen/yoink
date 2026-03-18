@@ -1,5 +1,5 @@
 use crate::error::{CowResult, YoinkError};
-use std::path::Path;
+use std::{fs::File, io, path::Path};
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -52,5 +52,28 @@ pub fn create_probe() -> impl FsProbe {
     #[cfg(target_os = "windows")]
     {
         windows::WindowsProbe::new()
+    }
+}
+
+pub fn kernal_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::kernal_copy(src, dest, on_progress)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not yet implemented",
+        ))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not yet implemented",
+        ))
     }
 }
