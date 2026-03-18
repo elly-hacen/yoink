@@ -4,21 +4,28 @@ use nix::libc::{ENOTSUP, EPERM};
 use nix::libc::{c_char, c_int};
 use nix::sys::statfs::statfs;
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::fs::metadata;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::{fs::File, io, os::unix::io::AsRawFd};
 
 // clonefile FFI
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     unsafe fn clonefile(src: *const c_char, dest: *const c_char, flags: u32) -> c_int;
+
+    // fcopyfile API
+    unsafe fn copyfile_state_alloc() -> *mut c_void;
+    unsafe fn copyfile_state_free(state: *mut c_void) -> c_int;
+    unsafe fn copyfile_state_set(state: *mut c_void, flag: u32, value: *const c_void) -> c_int;
+    unsafe fn copyfile_state_get(state: *mut c_void, flag: u32, dst: *mut c_void) -> c_int;
+    unsafe fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, flags: u32) -> c_int;
 }
 
 // MacOsProbe
-
 pub struct MacOsProbe {
     /// Negative-only cache: maps dev_id -> CowError for failed devices.
     cow_cache: RwLock<HashMap<u64, CowError>>,
@@ -124,5 +131,86 @@ impl FsProbe for MacOsProbe {
                 CowResult::Failed(cow_error)
             }
         }
+    }
+}
+
+const COPYFILE_ALL: u32 = 0x0F; // DATA | STAT | XATTR | ACL
+const COPYFILE_STATE_STATUS_CB: u32 = 6;
+const COPYFILE_STATE_STATUS_CTX: u32 = 7;
+const COPYFILE_STATE_COPIED: u32 = 8;
+const COPYFILE_COPY_DATA: c_int = 3;
+const COPYFILE_PROGRESS: c_int = 4;
+const COPYFILE_CONTINUE: c_int = 0;
+
+// kernal copy
+struct KernelCopyCtx<'a> {
+    on_progress: &'a mut dyn FnMut(u64), // raw pointer to the Rust closure that updates the progress bar
+    last_reported: u64, // tracks cumulative bytes so we can compute the delta each callback
+}
+
+/// C callback invoked by fcopyfile during data copy.
+/// Reads cumulative bytes from state, computes delta, calls Rust closure.
+unsafe extern "C" fn fcopy_progress_db(
+    what: c_int,
+    stage: c_int,
+    state: *mut c_void,
+    _src: *const c_char,
+    _dst: *const c_char,
+    ctx: *mut c_void,
+) -> c_int {
+    if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS {
+        unsafe {
+            let ctx = &mut *(ctx as *mut KernelCopyCtx);
+            let mut bytes_copied: i64 = 0;
+            copyfile_state_get(
+                state,
+                COPYFILE_STATE_COPIED,
+                &mut bytes_copied as *mut i64 as *mut c_void,
+            );
+            let current = bytes_copied as u64;
+            let delta = current - ctx.last_reported;
+            if delta > 0 {
+                (ctx.on_progress)(delta);
+                ctx.last_reported = current;
+            }
+        }
+    }
+    COPYFILE_CONTINUE
+}
+
+pub fn kernal_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
+    unsafe {
+        let state = copyfile_state_alloc();
+        if state.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut ctx = KernelCopyCtx {
+            on_progress: on_progress,
+            last_reported: 0,
+        };
+
+        copyfile_state_set(
+            state,
+            COPYFILE_STATE_STATUS_CB,
+            fcopy_progress_db as *const c_void,
+        );
+
+        copyfile_state_set(
+            state,
+            COPYFILE_STATE_STATUS_CTX,
+            &mut ctx as *mut KernelCopyCtx as *const c_void,
+        );
+
+        let result = fcopyfile(src.as_raw_fd(), dest.as_raw_fd(), state, COPYFILE_ALL);
+
+        copyfile_state_free(state);
+
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        };
+
+        let src_len = src.metadata()?.len();
+        Ok(src_len)
     }
 }
