@@ -1,11 +1,12 @@
 use super::progress::byte_progress_bar;
 use super::validate_file_op;
 use crate::error::CowResult;
+use crate::platform;
 use crate::{FsProbe, YoinkError};
 use indicatif::ProgressBar;
 use nix::sys::statvfs::statvfs;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -43,7 +44,7 @@ fn copy_file_with_pb(
     }
 
     // Source is readable?
-    let src_file = match File::open(src) {
+    let mut src_file = match File::open(src) {
         Ok(file) => file,
         Err(e) => {
             if e.kind() == io::ErrorKind::PermissionDenied {
@@ -77,8 +78,7 @@ fn copy_file_with_pb(
             available: available_space,
         });
     }
-
-    let dest_file = match File::create(&dest) {
+    let mut dest_file = match File::create(&dest) {
         Ok(file) => file,
         Err(e) => {
             if e.kind() == io::ErrorKind::PermissionDenied {
@@ -106,6 +106,30 @@ fn copy_file_with_pb(
         None
     };
     let active_pb = pb.or(own_pb.as_ref());
+
+    // clonefile failed — try kernel-space copy (fcopyfile on macOS)
+    // If this also fails, fall back to manual buffered loop
+    match platform::kernal_copy(&mut src_file, &mut dest_file, &mut |delta| {
+        if let Some(bar) = active_pb {
+            bar.inc(delta);
+        }
+    }) {
+        Ok(bytes) => {
+            fs::set_permissions(&dest, src_meta.permissions())?;
+            if let Some(bar) = own_pb {
+                bar.finish_and_clear();
+            }
+            return Ok(bytes);
+        }
+        Err(_) => {
+            // reset file position for manual fallback
+            src_file.seek(io::SeekFrom::Start(0))?;
+            dest_file.seek(io::SeekFrom::Start(0))?;
+            if let Some(bar) = active_pb {
+                bar.set_position(0);
+            }
+        }
+    }
 
     let mut reader = BufReader::with_capacity(BUFFER_SIZE, src_file);
     let mut writer = BufWriter::with_capacity(BUFFER_SIZE, dest_file);
