@@ -172,7 +172,9 @@ fn copy_dir(
 ) -> Result<u64, YoinkError> {
     let entries: Vec<DirEntry> = WalkDir::new(src)
         .into_iter()
-        .filter_map(|e| e.ok())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| YoinkError::Io(e.into()))?
+        .into_iter()
         .map(|e| {
             let rel_path = e.path().strip_prefix(src).unwrap().to_path_buf();
             let is_dir = e.file_type().is_dir();
@@ -209,6 +211,8 @@ fn copy_dir(
         let target = dest.join(&entry.rel_path);
         if entry.is_dir {
             fs::create_dir_all(&target)?;
+            let dir_meta = fs::metadata(&entry.path)?;
+            fs::set_permissions(&target, dir_meta.permissions())?;
         } else {
             copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb), false)?;
         }
