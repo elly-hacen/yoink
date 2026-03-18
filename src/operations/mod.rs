@@ -56,14 +56,7 @@ pub fn validate_file_op(
         });
     }
 
-    // 2. Source exists?
-    if !src.exists() {
-        return Err(YoinkError::NotFound {
-            path: src.to_path_buf(),
-        });
-    }
-
-    // 3. Resolve dest parent
+    // 2. Resolve dest parent
     let parent = resolve_dest_parent(&dest)?;
 
     // 4. Parent exists and is a directory?
