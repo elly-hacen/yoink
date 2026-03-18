@@ -142,7 +142,7 @@ const COPYFILE_COPY_DATA: c_int = 4;
 const COPYFILE_PROGRESS: c_int = 4;
 const COPYFILE_CONTINUE: c_int = 0;
 
-// kernal copy
+// kernel copy
 struct KernelCopyCtx<'a> {
     on_progress: &'a mut dyn FnMut(u64), // raw pointer to the Rust closure that updates the progress bar
     last_reported: u64, // tracks cumulative bytes so we can compute the delta each callback
@@ -178,7 +178,7 @@ unsafe extern "C" fn fcopy_progress_db(
     COPYFILE_CONTINUE
 }
 
-pub fn kernal_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
+pub fn kernel_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
     unsafe {
         let state = copyfile_state_alloc();
         if state.is_null() {
