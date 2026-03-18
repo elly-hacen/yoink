@@ -122,9 +122,10 @@ fn copy_file_with_pb(
             return Ok(bytes);
         }
         Err(_) => {
-            // reset file position for manual fallback
+            // reset file position and truncate partial data for manual fallback
             src_file.seek(io::SeekFrom::Start(0))?;
             dest_file.seek(io::SeekFrom::Start(0))?;
+            dest_file.set_len(0)?;
             if let Some(bar) = active_pb {
                 bar.set_position(0);
             }
