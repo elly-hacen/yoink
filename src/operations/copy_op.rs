@@ -109,18 +109,12 @@ fn copy_file_with_pb(
 
     // clonefile failed — try kernel-space copy (fcopyfile on macOS)
     // If this also fails, fall back to manual buffered loop
-    match platform::kernal_copy(&mut src_file, &mut dest_file, &mut |delta| {
+    let total_copied = match platform::kernel_copy(&mut src_file, &mut dest_file, &mut |delta| {
         if let Some(bar) = active_pb {
             bar.inc(delta);
         }
     }) {
-        Ok(bytes) => {
-            fs::set_permissions(&dest, src_meta.permissions())?;
-            if let Some(bar) = own_pb {
-                bar.finish_and_clear();
-            }
-            return Ok(bytes);
-        }
+        Ok(bytes) => bytes,
         Err(_) => {
             // reset file position and truncate partial data for manual fallback
             src_file.seek(io::SeekFrom::Start(0))?;
@@ -129,30 +123,27 @@ fn copy_file_with_pb(
             if let Some(bar) = active_pb {
                 bar.set_position(0);
             }
+
+            let mut reader = BufReader::with_capacity(BUFFER_SIZE, src_file);
+            let mut writer = BufWriter::with_capacity(BUFFER_SIZE, dest_file);
+            let mut buffer = vec![0u8; BUFFER_SIZE];
+            let mut copied: u64 = 0;
+
+            loop {
+                let bytes_read = reader.read(&mut buffer)?;
+                if bytes_read == 0 {
+                    break;
+                }
+                writer.write_all(&buffer[..bytes_read])?;
+                copied += bytes_read as u64;
+                if let Some(bar) = active_pb {
+                    bar.inc(bytes_read as u64);
+                }
+            }
+            writer.flush()?;
+            copied
         }
-    }
-
-    let mut reader = BufReader::with_capacity(BUFFER_SIZE, src_file);
-    let mut writer = BufWriter::with_capacity(BUFFER_SIZE, dest_file);
-
-    let mut buffer = vec![0u8; BUFFER_SIZE];
-    let mut total_copied: u64 = 0;
-
-    loop {
-        let bytes_read = reader.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break; // EOF
-        }
-
-        writer.write_all(&buffer[..bytes_read])?;
-        total_copied += bytes_read as u64;
-
-        if let Some(bar) = active_pb {
-            bar.inc(bytes_read as u64);
-        }
-    }
-
-    writer.flush()?;
+    };
 
     fs::set_permissions(&dest, src_meta.permissions())?;
 
