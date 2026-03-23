@@ -116,4 +116,7 @@ pub enum YoinkError {
 
     #[error("Directory traversal error: {0}")]
     WalkDir(#[from] walkdir::Error),
+
+    #[error("JSON serialization error: {0}")]
+    SerdeJson(#[from] serde_json::Error),
 }
