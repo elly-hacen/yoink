@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
-use yoink::{FsProbe, copy_file, create_probe, move_file};
+use yoink::{FsProbe, clipboard, clipboard::Operation, copy_file, create_probe, move_file};
 
 // yoink cp/mv <src> <dest>
 #[derive(Parser)]
@@ -45,6 +45,15 @@ enum Commands {
         #[arg(short = 'p', long = "parents")]
         parents: bool,
     },
+
+    /// Paste clipboard contents to current directory
+    Paste,
+
+    /// List files in clipboard
+    List,
+
+    /// Clear the clipboard
+    Clear,
 }
 
 // Shortcut CLI: yy/yx <src> <dest> (no subcommand needed)
@@ -139,6 +148,46 @@ fn main() {
                     human,
                     parents,
                 } => do_move(&src, &dest, human, parents, &probe),
+                Commands::List => {
+                    match clipboard::load() {
+                        Ok(cb) => {
+                           println!("Operation: {:?}", cb.operation());
+                           for entry in cb.entries() {
+                            println!("  {}", entry.display());
+                           }
+                        }
+                        Err(e) => eprintln!("Error: {}", e),
+                    }
+                },
+                Commands::Paste => {
+                    match clipboard::load() {
+                        Ok(cb) => {
+                            let current_dir = match std::env::current_dir() {
+                                Ok(dir) => dir,
+                                Err(e) => {eprintln!("Error: {}", e); return;}
+                            };
+                            for entry in cb.entries() {
+                                let file_name = entry.file_name().unwrap();
+                                let dest = current_dir.join(file_name);
+                                match cb.operation() {
+                                    Operation::Copy => do_copy(entry, &dest, false, false, &probe),
+                                    Operation::Cut => do_move(entry, &dest, false, false, &probe),
+                                }
+                            }
+                            // If cut, clear the clipboard after
+                            if matches!(cb.operation(), Operation::Cut) {
+                                let _ = clipboard::clear();
+                            }
+                        }
+                        Err(e) => eprintln!("Error: {}", e),
+                    }
+                },
+                Commands::Clear => {
+                    match clipboard::clear() {
+                        Ok(()) => println!("Clipboard cleared"),
+                        Err(e) => eprintln!("Error: {}", e),
+                    }
+                }
             }
         }
     }
