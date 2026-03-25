@@ -5,7 +5,7 @@ use serde_json::{from_str, to_string};
 use std::time::SystemTime;
 use std::{fs, path::PathBuf};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug)]
 pub enum Operation {
     Copy,
     Cut,
@@ -33,6 +33,10 @@ impl Clipboard {
 
     pub fn entries(&self) -> &[PathBuf] {
         &self.entries
+    }
+
+    pub fn get(&self, index: usize) -> Option<&PathBuf> {
+        self.entries.get(index)
     }
 }
 
