@@ -2,50 +2,34 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use yoink::{FsProbe, clipboard, clipboard::{Clipboard, Operation}, copy_file, create_probe, move_file};
 
-// yoink cp/mv <src> <dest>
 #[derive(Parser)]
 #[command(name = "yoink", about = "Smarter, faster cp & mv — CoW cloning")]
 struct Cli {
+    /// Source file path(s)
+    src: Vec<PathBuf>,
+
+    /// Destination path
+    #[arg(short = 'd', long = "dest")]
+    dest: Option<PathBuf>,
+
+    /// Move instead of copy
+    #[arg(short = 'm', long = "move")]
+    r#move: bool,
+
+    /// Show size in human-readable format (KB, MB, GB)
+    #[arg(short = 'H', long = "human")]
+    human: bool,
+
+    /// Create parent directories if they don't exist
+    #[arg(short = 'p', long = "parents")]
+    parents: bool,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Copy a file from source to destination
-    Cp {
-        /// Source file path
-        src: PathBuf,
-
-        /// Destination file path
-        dest: PathBuf,
-
-        // Show size in human-readable format (KB, MB, GB)
-        #[arg(short = 'H', long = "human")]
-        human: bool,
-
-        // Create parent directories if they don't exist
-        #[arg(short = 'p', long = "parents")]
-        parents: bool,
-    },
-
-    /// Move a file from source to destination
-    Mv {
-        /// Source file path
-        src: PathBuf,
-
-        /// Destination file path
-        dest: PathBuf,
-
-        // Show size in human-readable format (KB, MB, GB)
-        #[arg(short = 'H', long = "human")]
-        human: bool,
-
-        // Create parent directories if they don't exist
-        #[arg(short = 'p', long = "parents")]
-        parents: bool,
-    },
-
     /// Paste clipboard contents to current directory
     Paste {
         /// Optional indexes to paste (omit to paste all)
@@ -57,25 +41,6 @@ enum Commands {
 
     /// Clear the clipboard
     Clear,
-}
-
-// Shortcut CLI: yy/yx <src> <dest> (no subcommand needed)
-#[derive(Parser)]
-#[command(about = "Smarter, faster cp & mv — CoW cloning")]
-struct ShortcutCli {
-    /// Source file path(s)
-    #[arg(required = true)]
-    src: Vec<PathBuf>,
-
-    /// Destination file path (omit to stage to clipboard)
-    #[arg(short = 'd', long = "dest")]
-    dest: Option<PathBuf>,
-
-    #[arg(short = 'H', long = "human")]
-    human: bool,
-
-    #[arg(short = 'p', long = "parents")]
-    parents: bool,
 }
 
 fn bin_name() -> String {
@@ -130,124 +95,117 @@ fn fmt_size(bytes: u64) -> String {
     format!("{:.1} {}", size, UNITS[exp])
 }
 
+fn stage(sources: Vec<PathBuf>, operation: Operation) {
+    let mut entries = match clipboard::load() {
+        Ok(existing) => existing.entries().to_vec(),
+        Err(_) => vec![],
+    };
+    entries.extend(sources);
+    let cb = Clipboard::new(operation, entries);
+    let label = match cb.operation() {
+        Operation::Copy => "copy",
+        Operation::Cut => "cut",
+    };
+    match clipboard::save(&cb) {
+        Ok(()) => println!("Staged for {}", label),
+        Err(e) => eprintln!("Error: {}", e),
+    }
+}
+
+fn do_paste(indexes: Vec<usize>, probe: &dyn FsProbe) {
+    match clipboard::load() {
+        Ok(cb) => {
+            let current_dir = match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(e) => { eprintln!("Error: {}", e); return; }
+            };
+
+            let entries_to_paste: Vec<&PathBuf> = if indexes.is_empty() {
+                cb.entries().iter().collect()
+            } else {
+                indexes.iter().filter_map(|&i| cb.get(i)).collect()
+            };
+
+            if entries_to_paste.is_empty() {
+                eprintln!("Error: no valid indexes provided");
+                return;
+            }
+
+            for entry in &entries_to_paste {
+                let file_name = entry.file_name().unwrap();
+                let dest = current_dir.join(file_name);
+                match cb.operation() {
+                    Operation::Copy => do_copy(entry, &dest, false, false, probe),
+                    Operation::Cut => do_move(entry, &dest, false, false, probe),
+                }
+            }
+
+            if matches!(cb.operation(), Operation::Cut) && indexes.is_empty() {
+                let _ = clipboard::clear();
+            }
+        }
+        Err(e) => eprintln!("Error: {}", e),
+    }
+}
+
 fn main() {
     let probe = create_probe();
+    let name = bin_name();
 
-    match bin_name().as_str() {
-        "yx" => {
-            let args = ShortcutCli::parse();
-            match args.dest {
-                Some(dest) => {
-                    for src in &args.src {
-                        do_move(src, &dest, args.human, args.parents, &probe);
+    // Determine operation from binary name
+    let force_move = name == "yx";
+
+    let cli = Cli::parse();
+
+    // Subcommands take priority
+    if let Some(command) = cli.command {
+        match command {
+            Commands::Paste { indexes } => do_paste(indexes, &probe),
+            Commands::List => {
+                match clipboard::load() {
+                    Ok(cb) => {
+                        println!("Operation: {:?}", cb.operation());
+                        println!("{:<6} {}", "Index", "Path");
+                        for (index, entry) in cb.entries().iter().enumerate() {
+                            println!("  {:<4} {}", index, entry.display());
+                        }
                     }
+                    Err(e) => eprintln!("Error: {}", e),
                 }
-                None => {
-                    let mut entries = match clipboard::load() {
-                        Ok(existing) => existing.entries().to_vec(),
-                        Err(_) => vec![],
-                    };
-                    entries.extend(args.src);
-                    let cb = Clipboard::new(Operation::Cut, entries);
-                    match clipboard::save(&cb) {
-                        Ok(()) => println!("Staged for cut"),
-                        Err(e) => eprintln!("Error: {}", e),
-                    }
+            }
+            Commands::Clear => {
+                match clipboard::clear() {
+                    Ok(()) => println!("Clipboard cleared"),
+                    Err(e) => eprintln!("Error: {}", e),
                 }
             }
         }
-        "yy" => {
-            let args = ShortcutCli::parse();
-            match args.dest {
-                Some(dest) => {
-                    for src in &args.src {
-                        do_copy(src, &dest, args.human, args.parents, &probe);
-                    }
-                }
-                None => {
-                    let mut entries = match clipboard::load() {
-                        Ok(existing) => existing.entries().to_vec(),
-                        Err(_) => vec![],
-                    };
-                    entries.extend(args.src);
-                    let cb = Clipboard::new(Operation::Copy, entries);
-                    match clipboard::save(&cb) {
-                        Ok(()) => println!("Staged for copy"),
-                        Err(e) => eprintln!("Error: {}", e),
-                    }
+        return;
+    }
+
+    // File operations
+    if cli.src.is_empty() {
+        eprintln!("Error: no source files provided. Use --help for usage.");
+        return;
+    }
+
+    let is_move = force_move || cli.r#move;
+
+    match cli.dest {
+        Some(dest) => {
+            // Direct copy/move
+            for src in &cli.src {
+                if is_move {
+                    do_move(src, &dest, cli.human, cli.parents, &probe);
+                } else {
+                    do_copy(src, &dest, cli.human, cli.parents, &probe);
                 }
             }
         }
-        _ => {
-            let cli = Cli::parse();
-            match cli.command {
-                Commands::Cp {
-                    src,
-                    dest,
-                    human,
-                    parents,
-                } => do_copy(&src, &dest, human, parents, &probe),
-                Commands::Mv {
-                    src,
-                    dest,
-                    human,
-                    parents,
-                } => do_move(&src, &dest, human, parents, &probe),
-                Commands::List => {
-                    match clipboard::load() {
-                        Ok(cb) => {
-                            println!("Operation: {:?}", cb.operation());
-                            println!("{:<6} {}", "Index", "Path");
-                            for (index, entry) in cb.entries().iter().enumerate() {
-                                println!("  {:<4} {}", index, entry.display());
-                            }
-                        }
-                        Err(e) => eprintln!("Error: {}", e),
-                    }
-                },
-                Commands::Paste { indexes } => {
-                    match clipboard::load() {
-                        Ok(cb) => {
-                            let current_dir = match std::env::current_dir() {
-                                Ok(dir) => dir,
-                                Err(e) => { eprintln!("Error: {}", e); return; }
-                            };
-
-                            let entries_to_paste: Vec<&PathBuf> = if indexes.is_empty() {
-                                cb.entries().iter().collect()
-                            } else {
-                                indexes.iter().filter_map(|&i| cb.get(i)).collect()
-                            };
-
-                            if entries_to_paste.is_empty() {
-                                eprintln!("Error: no valid indexes provided");
-                                return;
-                            }
-
-                            for entry in &entries_to_paste {
-                                let file_name = entry.file_name().unwrap();
-                                let dest = current_dir.join(file_name);
-                                match cb.operation() {
-                                    Operation::Copy => do_copy(entry, &dest, false, false, &probe),
-                                    Operation::Cut => do_move(entry, &dest, false, false, &probe),
-                                }
-                            }
-
-                            // If cut and pasted ALL items, clear the clipboard
-                            if matches!(cb.operation(), Operation::Cut) && indexes.is_empty() {
-                                let _ = clipboard::clear();
-                            }
-                        }
-                        Err(e) => eprintln!("Error: {}", e),
-                    }
-                },
-                Commands::Clear => {
-                    match clipboard::clear() {
-                        Ok(()) => println!("Clipboard cleared"),
-                        Err(e) => eprintln!("Error: {}", e),
-                    }
-                }
-            }
+        None => {
+            // Stage to clipboard
+            let operation = if is_move { Operation::Cut } else { Operation::Copy };
+            stage(cli.src, operation);
         }
     }
 }
