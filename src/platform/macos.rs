@@ -143,6 +143,13 @@ const COPYFILE_PROGRESS: c_int = 4;
 const COPYFILE_CONTINUE: c_int = 0;
 
 // kernel copy
+struct CopyfileStateGuard(*mut c_void);
+impl Drop for CopyfileStateGuard {
+    fn drop(&mut self) {
+        unsafe { copyfile_state_free(self.0); }
+    }
+}
+
 struct KernelCopyCtx<'a> {
     on_progress: &'a mut dyn FnMut(u64), // raw pointer to the Rust closure that updates the progress bar
     last_reported: u64, // tracks cumulative bytes so we can compute the delta each callback
@@ -180,43 +187,40 @@ unsafe extern "C" fn fcopy_progress_db(
 
 pub fn kernel_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
     unsafe {
-        let state = copyfile_state_alloc();
-        if state.is_null() {
+        let raw_state = copyfile_state_alloc();
+        if raw_state.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let state = CopyfileStateGuard(raw_state);
 
         let mut ctx = KernelCopyCtx {
-            on_progress: on_progress,
+            on_progress,
             last_reported: 0,
         };
 
         if copyfile_state_set(
-            state,
+            state.0,
             COPYFILE_STATE_STATUS_CB,
             fcopy_progress_db as *const c_void,
         ) != 0
         {
-            copyfile_state_free(state);
             return Err(io::Error::last_os_error());
         }
 
         if copyfile_state_set(
-            state,
+            state.0,
             COPYFILE_STATE_STATUS_CTX,
             &mut ctx as *mut KernelCopyCtx as *const c_void,
         ) != 0
         {
-            copyfile_state_free(state);
             return Err(io::Error::last_os_error());
         }
 
-        let result = fcopyfile(src.as_raw_fd(), dest.as_raw_fd(), state, COPYFILE_ALL);
-
-        copyfile_state_free(state);
+        let result = fcopyfile(src.as_raw_fd(), dest.as_raw_fd(), state.0, COPYFILE_ALL);
 
         if result != 0 {
             return Err(io::Error::last_os_error());
-        };
+        }
 
         let src_len = src.metadata()?.len();
         Ok(src_len)
