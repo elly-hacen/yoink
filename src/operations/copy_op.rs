@@ -6,7 +6,7 @@ use crate::{FsProbe, YoinkError};
 use indicatif::ProgressBar;
 use nix::sys::statvfs::statvfs;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -78,16 +78,20 @@ fn copy_file_with_pb(
             available: available_space,
         });
     }
-    let mut dest_file = match File::create(&dest) {
+    let mut dest_file = match File::create_new(&dest) {
         Ok(file) => file,
-        Err(e) => {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                return Err(YoinkError::DestinationReadOnly {
-                    destination: dest.clone(),
-                });
-            }
-            return Err(YoinkError::Io(e));
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(YoinkError::DestinationExists {
+                src: src.to_path_buf(),
+                dest: dest.clone(),
+            });
         }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(YoinkError::DestinationReadOnly {
+                destination: dest.clone(),
+            });
+        }
+        Err(e) => return Err(YoinkError::Io(e)),
     };
 
     // COPY OPERATION
@@ -109,49 +113,56 @@ fn copy_file_with_pb(
 
     // clonefile failed — try kernel-space copy (fcopyfile on macOS)
     // If this also fails, fall back to manual buffered loop
-    let total_copied = match platform::kernel_copy(&mut src_file, &mut dest_file, &mut |delta| {
-        if let Some(bar) = active_pb {
-            bar.inc(delta);
-        }
-    }) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            // reset file position and truncate partial data for manual fallback
-            src_file.seek(io::SeekFrom::Start(0))?;
-            dest_file.seek(io::SeekFrom::Start(0))?;
-            dest_file.set_len(0)?;
+    let result = (|| -> Result<u64, YoinkError> {
+        let total_copied = match platform::kernel_copy(&mut src_file, &mut dest_file, &mut |delta| {
             if let Some(bar) = active_pb {
-                bar.set_position(0);
+                bar.inc(delta);
             }
-
-            let mut reader = BufReader::with_capacity(BUFFER_SIZE, src_file);
-            let mut writer = BufWriter::with_capacity(BUFFER_SIZE, dest_file);
-            let mut buffer = vec![0u8; BUFFER_SIZE];
-            let mut copied: u64 = 0;
-
-            loop {
-                let bytes_read = reader.read(&mut buffer)?;
-                if bytes_read == 0 {
-                    break;
-                }
-                writer.write_all(&buffer[..bytes_read])?;
-                copied += bytes_read as u64;
+        }) {
+            Ok(bytes) => bytes,
+            Err(kernel_err) => {
+                eprintln!("kernel_copy failed ({}), falling back to manual copy", kernel_err);
+                // reset file position and truncate partial data for manual fallback
+                src_file.seek(io::SeekFrom::Start(0))?;
+                dest_file.seek(io::SeekFrom::Start(0))?;
+                dest_file.set_len(0)?;
                 if let Some(bar) = active_pb {
-                    bar.inc(bytes_read as u64);
+                    bar.set_position(0);
                 }
-            }
-            writer.flush()?;
-            copied
-        }
-    };
 
-    fs::set_permissions(&dest, src_meta.permissions())?;
+                let mut buffer = vec![0u8; BUFFER_SIZE];
+                let mut copied: u64 = 0;
+
+                loop {
+                    let bytes_read = src_file.read(&mut buffer)?;
+                    if bytes_read == 0 {
+                        break;
+                    }
+                    dest_file.write_all(&buffer[..bytes_read])?;
+                    copied += bytes_read as u64;
+                    if let Some(bar) = active_pb {
+                        bar.inc(bytes_read as u64);
+                    }
+                }
+                dest_file.flush()?;
+                copied
+            }
+        };
+
+        fs::set_permissions(&dest, src_meta.permissions())?;
+        Ok(total_copied)
+    })();
 
     if let Some(bar) = own_pb {
         bar.finish_and_clear();
     }
 
-    Ok(total_copied)
+    // Clean up partial file on failure
+    if result.is_err() {
+        let _ = fs::remove_file(&dest);
+    }
+
+    result
 }
 
 fn get_available_space(path: &Path) -> Result<u64, YoinkError> {
@@ -168,13 +179,14 @@ fn copy_dir(
     src: &Path,
     dest: &Path,
     probe: &dyn FsProbe,
-    _parents: bool,
+    parents: bool,
 ) -> Result<u64, YoinkError> {
     let entries: Vec<DirEntry> = WalkDir::new(src)
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| YoinkError::Io(e.into()))?
         .into_iter()
+        .filter(|e| !e.path_is_symlink())
         .map(|e| {
             let rel_path = e.path().strip_prefix(src).unwrap().to_path_buf();
             let is_dir = e.file_type().is_dir();
@@ -214,7 +226,7 @@ fn copy_dir(
             let dir_meta = fs::metadata(&entry.path)?;
             fs::set_permissions(&target, dir_meta.permissions())?;
         } else {
-            copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb), false)?;
+            copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb), parents)?;
         }
     }
 

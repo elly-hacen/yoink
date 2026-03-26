@@ -75,14 +75,6 @@ pub fn validate_file_op(
         };
     }
 
-    // 5. Dest doesn't already exist?
-    if dest.exists() {
-        return Err(YoinkError::DestinationExists {
-            src: src.to_path_buf(),
-            dest: dest.clone(),
-        });
-    }
-
     Ok((dest, parent))
 }
 
