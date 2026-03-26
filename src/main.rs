@@ -54,7 +54,7 @@ fn bin_name() -> String {
         .unwrap_or_else(|| "yoink".to_string())
 }
 
-fn do_copy(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsProbe) {
+fn do_copy(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsProbe) -> bool {
     match copy_file(src, dest, probe, parents) {
         Ok(bytes) => {
             let size = if human {
@@ -62,13 +62,17 @@ fn do_copy(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsPr
             } else {
                 format!("{} bytes", bytes)
             };
-            println!("Copied {}", size)
+            println!("Copied {}", size);
+            true
         }
-        Err(e) => eprintln!("Error: {}", e),
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            false
+        }
     }
 }
 
-fn do_move(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsProbe) {
+fn do_move(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsProbe) -> bool {
     match move_file(src, dest, probe, parents) {
         Ok(bytes) => {
             let size = if human {
@@ -76,9 +80,13 @@ fn do_move(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsPr
             } else {
                 format!("{} bytes", bytes)
             };
-            println!("Moved {}", size)
+            println!("Moved {}", size);
+            true
         }
-        Err(e) => eprintln!("Error: {}", e),
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            false
+        }
     }
 }
 
@@ -98,7 +106,11 @@ fn fmt_size(bytes: u64) -> String {
 fn stage(sources: Vec<PathBuf>, operation: Operation) {
     let mut entries = match clipboard::load() {
         Ok(existing) => existing.entries().to_vec(),
-        Err(_) => vec![],
+        Err(yoink::YoinkError::ClipboardEmpty) => vec![],
+        Err(e) => {
+            eprintln!("Error loading clipboard: {}", e);
+            std::process::exit(1);
+        }
     };
     entries.extend(sources);
     let cb = Clipboard::new(operation, entries);
@@ -108,7 +120,10 @@ fn stage(sources: Vec<PathBuf>, operation: Operation) {
     };
     match clipboard::save(&cb) {
         Ok(()) => println!("Staged for {}", label),
-        Err(e) => eprintln!("Error: {}", e),
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
     }
 }
 
@@ -128,23 +143,36 @@ fn do_paste(indexes: Vec<usize>, probe: &dyn FsProbe) {
 
             if entries_to_paste.is_empty() {
                 eprintln!("Error: no valid indexes provided");
-                return;
+                std::process::exit(1);
             }
 
+            let mut has_error = false;
             for entry in &entries_to_paste {
-                let file_name = entry.file_name().unwrap();
+                let file_name = match entry.file_name() {
+                    Some(name) => name,
+                    None => {
+                        eprintln!("Error: invalid path {}", entry.display());
+                        has_error = true;
+                        continue;
+                    }
+                };
                 let dest = current_dir.join(file_name);
-                match cb.operation() {
+                let ok = match cb.operation() {
                     Operation::Copy => do_copy(entry, &dest, false, false, probe),
                     Operation::Cut => do_move(entry, &dest, false, false, probe),
-                }
+                };
+                if !ok { has_error = true; }
             }
 
             if matches!(cb.operation(), Operation::Cut) && indexes.is_empty() {
                 let _ = clipboard::clear();
             }
+            if has_error { std::process::exit(1); }
         }
-        Err(e) => eprintln!("Error: {}", e),
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
     }
 }
 
@@ -170,13 +198,19 @@ fn main() {
                             println!("  {:<4} {}", index, entry.display());
                         }
                     }
-                    Err(e) => eprintln!("Error: {}", e),
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
                 }
             }
             Commands::Clear => {
                 match clipboard::clear() {
                     Ok(()) => println!("Clipboard cleared"),
-                    Err(e) => eprintln!("Error: {}", e),
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
                 }
             }
         }
@@ -186,7 +220,7 @@ fn main() {
     // File operations
     if cli.src.is_empty() {
         eprintln!("Error: no source files provided. Use --help for usage.");
-        return;
+        std::process::exit(1);
     }
 
     let is_move = force_move || cli.r#move;
@@ -194,13 +228,16 @@ fn main() {
     match cli.dest {
         Some(dest) => {
             // Direct copy/move
+            let mut has_error = false;
             for src in &cli.src {
-                if is_move {
-                    do_move(src, &dest, cli.human, cli.parents, &probe);
+                let ok = if is_move {
+                    do_move(src, &dest, cli.human, cli.parents, &probe)
                 } else {
-                    do_copy(src, &dest, cli.human, cli.parents, &probe);
-                }
+                    do_copy(src, &dest, cli.human, cli.parents, &probe)
+                };
+                if !ok { has_error = true; }
             }
+            if has_error { std::process::exit(1); }
         }
         None => {
             // Stage to clipboard
