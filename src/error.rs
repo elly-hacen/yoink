@@ -11,6 +11,7 @@ pub enum CowError {
     PermissionDenied,
     FileTypeUnsupported,
     CrossSubvolume,
+    InvalidPath,
     KernelRefused { errno: i32 },
 }
 
