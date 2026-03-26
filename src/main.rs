@@ -31,9 +31,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Paste clipboard contents to current directory
+    /// Supports: 0 1 2, 0,1,2, 0..3, ..3
     Paste {
-        /// Optional indexes to paste (omit to paste all)
-        indexes: Vec<usize>,
+        /// Index expressions (e.g. 0,1 0..3 ..3)
+        indexes: Vec<String>,
     },
 
     /// List files in clipboard
@@ -127,6 +128,39 @@ fn stage(sources: Vec<PathBuf>, operation: Operation) {
     }
 }
 
+/// Parse index expressions into a flat Vec<usize>
+/// Supports: "0" "1,2,3" "0..3" "..3"
+fn parse_indexes(args: &[String]) -> Result<Vec<usize>, String> {
+    let mut result = Vec::new();
+    for arg in args {
+        for part in arg.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some(range) = part.strip_prefix("..") {
+                // ..3 -> 0,1,2,3
+                let end: usize = range.parse().map_err(|_| format!("invalid index: {}", part))?;
+                result.extend(0..=end);
+            } else if part.contains("..") {
+                // 0..3 -> 0,1,2,3
+                let parts: Vec<&str> = part.split("..").collect();
+                if parts.len() != 2 {
+                    return Err(format!("invalid range: {}", part));
+                }
+                let start: usize = parts[0].parse().map_err(|_| format!("invalid index: {}", parts[0]))?;
+                let end: usize = parts[1].parse().map_err(|_| format!("invalid index: {}", parts[1]))?;
+                result.extend(start..=end);
+            } else {
+                // single number
+                let idx: usize = part.parse().map_err(|_| format!("invalid index: {}", part))?;
+                result.push(idx);
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn do_paste(indexes: Vec<usize>, probe: &dyn FsProbe) {
     match clipboard::load() {
         Ok(cb) => {
@@ -188,7 +222,16 @@ fn main() {
     // Subcommands take priority
     if let Some(command) = cli.command {
         match command {
-            Commands::Paste { indexes } => do_paste(indexes, &probe),
+            Commands::Paste { indexes } => {
+                let parsed = match parse_indexes(&indexes) {
+                    Ok(idx) => idx,
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        std::process::exit(1);
+                    }
+                };
+                do_paste(parsed, &probe);
+            }
             Commands::List => {
                 match clipboard::load() {
                     Ok(cb) => {
