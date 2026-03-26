@@ -43,9 +43,9 @@ impl MacOsProbe {
     /// Call macOS clonefile() syscall. Returns Ok(()) on success, CowError on failure.
     fn try_clonefile(&self, src: &Path, dest: &Path) -> Result<(), CowError> {
         let c_src =
-            CString::new(src.as_os_str().as_bytes()).map_err(|_| CowError::FileTypeUnsupported)?;
+            CString::new(src.as_os_str().as_bytes()).map_err(|_| CowError::InvalidPath)?;
         let c_dest =
-            CString::new(dest.as_os_str().as_bytes()).map_err(|_| CowError::FileTypeUnsupported)?;
+            CString::new(dest.as_os_str().as_bytes()).map_err(|_| CowError::InvalidPath)?;
 
         let result = unsafe { clonefile(c_src.as_ptr(), c_dest.as_ptr(), 0) };
 
@@ -158,7 +158,7 @@ unsafe extern "C" fn fcopy_progress_db(
     _dst: *const c_char,
     ctx: *mut c_void,
 ) -> c_int {
-    if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS {
+    if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS && !ctx.is_null() {
         unsafe {
             let ctx = &mut *(ctx as *mut KernelCopyCtx);
             let mut bytes_copied: i64 = 0;
