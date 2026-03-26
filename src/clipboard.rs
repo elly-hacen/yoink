@@ -48,7 +48,9 @@ pub fn save(clipboard: &Clipboard) -> Result<(), YoinkError> {
     }
 
     let json = to_string(clipboard)?;
-    fs::write(&clipboard_file_path, json)?;
+    let tmp_path = clipboard_file_path.with_extension("json.tmp");
+    fs::write(&tmp_path, json)?;
+    fs::rename(&tmp_path, &clipboard_file_path)?;
 
     Ok(())
 }
