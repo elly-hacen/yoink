@@ -1,17 +1,17 @@
 use super::{FsInfo, FsProbe};
 use crate::error::{CowError, CowResult, YoinkError};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::RwLock;
 
 pub struct LinuxProbe {
-    cow_cache: RefCell<HashMap<u64, CowError>>,
+    cow_cache: RwLock<HashMap<u64, CowError>>,
 }
 
 impl LinuxProbe {
     pub fn new() -> Self {
         Self {
-            cow_cache: RefCell::new(HashMap::new()),
+            cow_cache: RwLock::new(HashMap::new()),
         }
     }
 }
