@@ -1,0 +1,74 @@
+use std::io::{self, Write};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OverwriteMode {
+    /// Default: error if destination exists
+    NoClobber,
+    /// -f: remove destination and overwrite
+    Force,
+    /// -i: prompt user before overwriting
+    Interactive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SymlinkMode {
+    /// -P (default): don't follow symlinks, copy them as symlinks
+    NoFollow,
+    /// -H: follow symlinks on command line args only
+    FollowCmdLine,
+    /// -L: follow all symlinks
+    FollowAll,
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyOptions {
+    pub overwrite: OverwriteMode,
+    pub verbose: bool,
+    pub preserve: bool,
+    pub symlink_mode: SymlinkMode,
+    pub create_symlinks: bool,
+    pub create_hardlinks: bool,
+    pub no_cross_mount: bool,
+    pub skip_xattrs: bool,
+    pub preserve_sparse: bool,
+    pub parents: bool,
+    pub human: bool,
+    pub no_follow_target: bool,
+}
+
+impl Default for CopyOptions {
+    fn default() -> Self {
+        Self {
+            overwrite: OverwriteMode::NoClobber,
+            verbose: false,
+            preserve: false,
+            symlink_mode: SymlinkMode::NoFollow,
+            create_symlinks: false,
+            create_hardlinks: false,
+            no_cross_mount: false,
+            skip_xattrs: false,
+            preserve_sparse: false,
+            parents: false,
+            human: false,
+            no_follow_target: false,
+        }
+    }
+}
+
+impl CopyOptions {
+    /// Prompt user "overwrite <path>? (y/n)" — returns true if yes
+    pub fn confirm_overwrite(&self, path: &Path) -> bool {
+        if self.overwrite != OverwriteMode::Interactive {
+            return self.overwrite == OverwriteMode::Force;
+        }
+        eprint!("overwrite {}? (y/n) ", path.display());
+        io::stderr().flush().ok();
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).is_ok() {
+            input.trim().starts_with(['y', 'Y'])
+        } else {
+            false
+        }
+    }
+}
