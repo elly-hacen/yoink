@@ -40,8 +40,8 @@ pub enum YoinkError {
     #[error("Source not found: {path}")]
     NotFound { path: PathBuf },
 
-    #[error("Expected file, got a dir '{directory}'")]
-    NotAFile { directory: PathBuf },
+    #[error("Not a regular file: '{path}'")]
+    NotAFile { path: PathBuf },
 
     #[error("Expected directory, got '{file}' file")]
     NotADirectory { file: PathBuf },
