@@ -3,7 +3,7 @@ use std::path::Path;
 use yoink::cli::{self, Cli, Commands};
 use yoink::clipboard::{self, Operation};
 use yoink::options::CopyOptions;
-use yoink::util::fmt_size;
+use yoink::util::{die, fmt_size};
 use yoink::{FsProbe, copy_file, create_probe, move_file};
 
 fn do_copy(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> bool {
@@ -47,10 +47,7 @@ fn main() {
             Commands::Paste { indexes } => {
                 let parsed = match cli::parse_indexes(&indexes) {
                     Ok(idx) => idx,
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        std::process::exit(1);
-                    }
+                    Err(e) => die(e),
                 };
                 clipboard::paste(
                     parsed,
@@ -62,10 +59,7 @@ fn main() {
             Commands::Clear => {
                 match clipboard::clear() {
                     Ok(()) => println!("Clipboard cleared"),
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        std::process::exit(1);
-                    }
+                    Err(e) => die(e),
                 }
             }
         }
@@ -74,8 +68,7 @@ fn main() {
 
     // File operations
     if cli.src.is_empty() {
-        eprintln!("Error: no source files provided. Use --help for usage.");
-        std::process::exit(1);
+        die("no source files provided. Use --help for usage.");
     }
 
     let is_move = force_move || cli.r#move;
