@@ -1,3 +1,4 @@
+use crate::options::{CopyOptions, OverwriteMode};
 use crate::YoinkError;
 use progress::scan_spinner;
 use std::{
@@ -15,7 +16,7 @@ pub mod progress;
 pub fn validate_file_op(
     src: &Path,
     dest: &Path,
-    parents: bool,
+    opts: &CopyOptions,
 ) -> Result<(PathBuf, PathBuf), YoinkError> {
     if !src.exists() {
         return Err(YoinkError::NotFound {
@@ -33,7 +34,7 @@ pub fn validate_file_op(
     let dest = if has_slash {
         if !dest.is_dir() {
             let dir_path = dest.to_path_buf();
-            if parents {
+            if opts.parents {
                 fs::create_dir_all(&dir_path)?;
             } else {
                 return Err(YoinkError::ParentNotFound {
@@ -59,20 +60,50 @@ pub fn validate_file_op(
     // 2. Resolve dest parent
     let parent = resolve_dest_parent(&dest)?;
 
-    // 4. Parent exists and is a directory?
+    // 3. Parent exists and is a directory?
     if parent.exists() && !parent.is_dir() {
         return Err(YoinkError::NotADirectory {
             file: parent.clone(),
         });
     }
     if !parent.exists() {
-        if parents {
+        if opts.parents {
             fs::create_dir_all(&parent)?;
         } else {
             return Err(YoinkError::ParentNotFound {
                 directory: parent.clone(),
             });
         };
+    }
+
+    // 4. Handle existing destination based on overwrite mode
+    if dest.exists() {
+        match opts.overwrite {
+            OverwriteMode::NoClobber => {
+                return Err(YoinkError::DestinationExists {
+                    src: src.to_path_buf(),
+                    dest: dest.clone(),
+                });
+            }
+            OverwriteMode::Force => {
+                if dest.is_dir() {
+                    fs::remove_dir_all(&dest)?;
+                } else {
+                    fs::remove_file(&dest)?;
+                }
+            }
+            OverwriteMode::Interactive => {
+                if opts.confirm_overwrite(&dest) {
+                    if dest.is_dir() {
+                        fs::remove_dir_all(&dest)?;
+                    } else {
+                        fs::remove_file(&dest)?;
+                    }
+                } else {
+                    return Err(YoinkError::Cancelled);
+                }
+            }
+        }
     }
 
     Ok((dest, parent))
