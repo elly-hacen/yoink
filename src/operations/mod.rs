@@ -28,18 +28,21 @@ pub fn validate_file_op(
     dest: &Path,
     opts: &CopyOptions,
 ) -> Result<(PathBuf, PathBuf), YoinkError> {
-    if !src.exists() {
+    // exists() follows symlinks — broken symlinks return false. Check the link itself too.
+    if !src.exists() && !src.symlink_metadata().is_ok() {
         return Err(YoinkError::NotFound {
             path: src.to_path_buf(),
         });
     }
 
-    // dest ends with "/" or is an existing dir -> treat as directory
-    let has_slash = dest.is_dir()
-        || dest
-            .as_os_str()
-            .to_string_lossy()
-            .ends_with(std::path::MAIN_SEPARATOR);
+    // dest ends with "/" or is an existing dir -> append source filename
+    // Exception: with force, if src is a file and dest is a dir, replace the dir entirely
+    let dest_is_dir = dest.is_dir();
+    let explicit_slash = dest
+        .as_os_str()
+        .to_string_lossy()
+        .ends_with(std::path::MAIN_SEPARATOR);
+    let has_slash = explicit_slash || (dest_is_dir && !(opts.overwrite == OverwriteMode::Force && !src.is_dir()));
 
     let dest = if has_slash {
         if !dest.is_dir() {
@@ -65,6 +68,20 @@ pub fn validate_file_op(
         return Err(YoinkError::SourceIsDestination {
             path: src.to_path_buf(),
         });
+    }
+
+    // dest inside src? (e.g. cp dir dir/sub/copy — would recurse forever)
+    if src.is_dir() {
+        if let (Ok(abs_src), Ok(abs_dest)) = (fs::canonicalize(src), dest.parent().map(|p| {
+            if p.exists() { fs::canonicalize(p).map(|cp| cp.join(dest.file_name().unwrap_or_default())) }
+            else { Ok(dest.to_path_buf()) }
+        }).unwrap_or(Ok(dest.to_path_buf()))) {
+            if abs_dest.starts_with(&abs_src) {
+                return Err(YoinkError::SourceIsDestination {
+                    path: src.to_path_buf(),
+                });
+            }
+        }
     }
 
     // 2. Resolve dest parent
