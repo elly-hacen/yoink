@@ -96,6 +96,14 @@ fn copy_file_with_pb(
         return copy_dir(src, &dest, probe, opts);
     }
 
+    // Skip special files (FIFO, socket, device) — File::open would hang or fail
+    let src_ft = src.symlink_metadata()?.file_type();
+    if !src_ft.is_file() && !src_ft.is_symlink() {
+        return Err(YoinkError::NotAFile {
+            path: src.to_path_buf(),
+        });
+    }
+
     // Source is readable?
     let mut src_file = match File::open(src) {
         Ok(file) => file,
@@ -333,12 +341,18 @@ fn copy_dir(
         .map_err(|e| YoinkError::Io(e.into()))?
         .into_iter()
         .filter(|e| {
+            // -x: skip entries on different devices
             if let Some(dev) = src_dev {
                 if let Ok(m) = e.metadata() {
                     if m.dev() != dev {
                         return false;
                     }
                 }
+            }
+            // Skip special files (FIFO, socket, device) inside directories
+            let ft = e.file_type();
+            if !ft.is_dir() && !ft.is_file() && !e.path_is_symlink() {
+                return false;
             }
             true
         })
