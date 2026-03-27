@@ -1,3 +1,5 @@
+use std::fmt::Display;
+
 pub fn fmt_size(bytes: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
 
@@ -9,4 +11,9 @@ pub fn fmt_size(bytes: u64) -> String {
     let size = bytes as f64 / (1u64 << (exp * 10)) as f64;
 
     format!("{:.1} {}", size, UNITS[exp])
+}
+
+pub fn die(msg: impl Display) -> ! {
+    eprintln!("Error: {}", msg);
+    std::process::exit(1);
 }
