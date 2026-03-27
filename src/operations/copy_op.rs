@@ -20,27 +20,29 @@ const BUFFER_SIZE: usize = 256 * 1024;
 struct DirEntry {
     path: PathBuf,
     rel_path: PathBuf,
-    size: u64,
     is_dir: bool,
     is_symlink: bool,
     permissions: Option<Permissions>,
 }
 
 /// If src should be linked instead of copied, do it and return the result. Otherwise None.
+/// `known_symlink` lets callers skip the extra symlink_metadata() syscall when they already know.
 fn handle_link_modes(
     src: &Path,
     dest: &Path,
     opts: &CopyOptions,
+    known_symlink: Option<bool>,
 ) -> Option<Result<u64, YoinkError>> {
-    // Symlink on source with NoFollow: copy symlink as symlink
-    if let Ok(meta) = src.symlink_metadata() {
-        if meta.is_symlink() && opts.symlink_mode == SymlinkMode::NoFollow {
-            let result = fs::read_link(src).and_then(|target| {
-                unix_symlink(&target, dest)?;
-                Ok(0)
-            });
-            return Some(result.map_err(YoinkError::Io));
-        }
+    // Symlink with NoFollow: copy the link itself, not what it points to
+    let is_symlink = known_symlink.unwrap_or_else(|| {
+        src.symlink_metadata().map(|m| m.is_symlink()).unwrap_or(false)
+    });
+    if is_symlink && opts.symlink_mode == SymlinkMode::NoFollow {
+        let result = fs::read_link(src).and_then(|target| {
+            unix_symlink(&target, dest)?;
+            Ok(0)
+        });
+        return Some(result.map_err(YoinkError::Io));
     }
 
     // -s: create symbolic link instead of copying
@@ -85,7 +87,7 @@ fn copy_file_with_pb(
     }
 
     // Symlink/hardlink modes
-    if let Some(result) = handle_link_modes(src, &dest, opts) {
+    if let Some(result) = handle_link_modes(src, &dest, opts, None) {
         return result;
     }
 
@@ -323,6 +325,7 @@ fn copy_dir(
 
     let follow_links = opts.symlink_mode == SymlinkMode::FollowAll;
 
+    let mut total_bytes: u64 = 0;
     let entries: Vec<DirEntry> = WalkDir::new(src)
         .follow_links(follow_links)
         .into_iter()
@@ -330,7 +333,6 @@ fn copy_dir(
         .map_err(|e| YoinkError::Io(e.into()))?
         .into_iter()
         .filter(|e| {
-            // -x: skip entries on different devices
             if let Some(dev) = src_dev {
                 if let Ok(m) = e.metadata() {
                     if m.dev() != dev {
@@ -345,21 +347,18 @@ fn copy_dir(
             let is_dir = e.file_type().is_dir();
             let is_symlink = e.path_is_symlink();
             // Grab metadata now — into_path() below consumes the entry
-            let (size, permissions) = if is_dir {
-                let perms = e.metadata().ok().map(|m| m.permissions());
-                (0, perms)
+            let permissions = if is_dir {
+                e.metadata().ok().map(|m| m.permissions())
             } else if is_symlink {
-                (0, None)
+                None
             } else {
                 let meta = e.metadata().ok();
-                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                let perms = meta.map(|m| m.permissions());
-                (size, perms)
+                total_bytes += meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                meta.map(|m| m.permissions())
             };
             DirEntry {
                 path: e.into_path(),
                 rel_path,
-                size,
                 is_dir,
                 is_symlink,
                 permissions,
@@ -370,8 +369,6 @@ fn copy_dir(
     fs::create_dir(dest)?;
 
     let mut copied: u64 = 0;
-
-    let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
 
     let pb = byte_progress_bar(total_bytes);
     pb.set_message(
@@ -394,10 +391,8 @@ fn copy_dir(
             eprintln!("{} -> {}", entry.path.display(), target.display());
         }
 
-        // Symlink: copy the link itself, not what it points to
-        if entry.is_symlink && opts.symlink_mode == SymlinkMode::NoFollow {
-            let link_target = fs::read_link(&entry.path)?;
-            unix_symlink(&link_target, &target)?;
+        if let Some(result) = handle_link_modes(&entry.path, &target, &child_opts, Some(entry.is_symlink)) {
+            result?;
         } else if entry.is_dir {
             fs::create_dir_all(&target)?;
             // Already have permissions from the scan, no extra stat needed
@@ -408,8 +403,6 @@ fn copy_dir(
                 let dir_meta = fs::metadata(&entry.path)?;
                 preserve_metadata(&target, &dir_meta)?;
             }
-        } else if let Some(result) = handle_link_modes(&entry.path, &target, &child_opts) {
-            result?;
         } else {
             copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb), &child_opts)?;
         }
