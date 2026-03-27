@@ -11,6 +11,16 @@ pub mod copy_op;
 pub mod move_op;
 pub mod progress;
 
+/// Remove a destination path (file or directory).
+fn remove_dest(dest: &Path) -> Result<(), YoinkError> {
+    if dest.is_dir() {
+        fs::remove_dir_all(dest)?;
+    } else {
+        fs::remove_file(dest)?;
+    }
+    Ok(())
+}
+
 /// Shared validation for both copy and move operations.
 /// Returns (resolved_dest, parent_dir) on success.
 pub fn validate_file_op(
@@ -86,19 +96,11 @@ pub fn validate_file_op(
                 });
             }
             OverwriteMode::Force => {
-                if dest.is_dir() {
-                    fs::remove_dir_all(&dest)?;
-                } else {
-                    fs::remove_file(&dest)?;
-                }
+                remove_dest(&dest)?;
             }
             OverwriteMode::Interactive => {
                 if opts.confirm_overwrite(&dest) {
-                    if dest.is_dir() {
-                        fs::remove_dir_all(&dest)?;
-                    } else {
-                        fs::remove_file(&dest)?;
-                    }
+                    remove_dest(&dest)?;
                 } else {
                     return Err(YoinkError::Cancelled);
                 }
