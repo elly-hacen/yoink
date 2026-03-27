@@ -24,12 +24,13 @@ serde_json = "1"
 dirs = "6"
 walkdir = "2"
 rayon = "1"
+filetime = "0.2.27"
 indicatif = "0.17"
 chrono = { version = "0.4", features = ["serde"] }
 ctrlc = "3"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.1", features = ["fs"] }
+nix = { version = "0.31.1", features = ["fs", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Storage_FileSystem"] }
