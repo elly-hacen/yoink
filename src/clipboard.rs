@@ -1,3 +1,4 @@
+use crate::util::die;
 use crate::YoinkError;
 use dirs::cache_dir;
 use serde::{Deserialize, Serialize};
@@ -91,10 +92,7 @@ pub fn stage(sources: Vec<PathBuf>, operation: Operation) {
     let mut entries = match load() {
         Ok(existing) => existing.entries().to_vec(),
         Err(YoinkError::ClipboardEmpty) => vec![],
-        Err(e) => {
-            eprintln!("Error loading clipboard: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => die(format!("loading clipboard: {}", e)),
     };
     entries.extend(sources);
     let cb = Clipboard::new(operation, entries);
@@ -104,10 +102,7 @@ pub fn stage(sources: Vec<PathBuf>, operation: Operation) {
     };
     match save(&cb) {
         Ok(()) => println!("Staged for {}", label),
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => die(e),
     }
 }
 
@@ -120,10 +115,7 @@ pub fn list() {
                 println!("  {:<4} {}", index, entry.display());
             }
         }
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => die(e),
     }
 }
 
@@ -136,10 +128,7 @@ pub fn paste(
         Ok(cb) => {
             let current_dir = match std::env::current_dir() {
                 Ok(dir) => dir,
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
-                }
+                Err(e) => die(e),
             };
 
             let entries_to_paste: Vec<&PathBuf> = if indexes.is_empty() {
@@ -149,8 +138,7 @@ pub fn paste(
             };
 
             if entries_to_paste.is_empty() {
-                eprintln!("Error: no valid indexes provided");
-                std::process::exit(1);
+                die("no valid indexes provided");
             }
 
             let mut has_error = false;
@@ -180,9 +168,6 @@ pub fn paste(
                 std::process::exit(1);
             }
         }
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => die(e),
     }
 }
