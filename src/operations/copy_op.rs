@@ -8,7 +8,7 @@ use filetime::{FileTime, set_file_times};
 use indicatif::ProgressBar;
 use nix::sys::statvfs::statvfs;
 use nix::unistd::{Uid, Gid, chown};
-use std::fs::{self, File};
+use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, symlink as unix_symlink};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,42 @@ struct DirEntry {
     size: u64,
     is_dir: bool,
     is_symlink: bool,
+    permissions: Option<Permissions>,
+}
+
+/// If src should be linked instead of copied, do it and return the result. Otherwise None.
+fn handle_link_modes(
+    src: &Path,
+    dest: &Path,
+    opts: &CopyOptions,
+) -> Option<Result<u64, YoinkError>> {
+    // Symlink on source with NoFollow: copy symlink as symlink
+    if let Ok(meta) = src.symlink_metadata() {
+        if meta.is_symlink() && opts.symlink_mode == SymlinkMode::NoFollow {
+            let result = fs::read_link(src).and_then(|target| {
+                unix_symlink(&target, dest)?;
+                Ok(0)
+            });
+            return Some(result.map_err(YoinkError::Io));
+        }
+    }
+
+    // -s: create symbolic link instead of copying
+    if opts.create_symlinks {
+        let result = fs::canonicalize(src).and_then(|abs| {
+            unix_symlink(&abs, dest)?;
+            Ok(0)
+        });
+        return Some(result.map_err(YoinkError::Io));
+    }
+
+    // -l: create hard link instead of copying
+    if opts.create_hardlinks {
+        let result = fs::hard_link(src, dest).map(|_| 0);
+        return Some(result.map_err(YoinkError::Io));
+    }
+
+    None
 }
 
 pub fn copy_file(
@@ -48,24 +84,9 @@ fn copy_file_with_pb(
         eprintln!("{} -> {}", src.display(), dest.display());
     }
 
-    // Symlink on source: handle based on symlink mode
-    if src.symlink_metadata()?.is_symlink() && opts.symlink_mode == SymlinkMode::NoFollow {
-        let link_target = fs::read_link(src)?;
-        unix_symlink(&link_target, &dest)?;
-        return Ok(0);
-    }
-
-    // -s: create symbolic link instead of copying
-    if opts.create_symlinks {
-        let abs_src = fs::canonicalize(src)?;
-        unix_symlink(&abs_src, &dest)?;
-        return Ok(0);
-    }
-
-    // -l: create hard link instead of copying
-    if opts.create_hardlinks {
-        fs::hard_link(src, &dest)?;
-        return Ok(0);
+    // Symlink/hardlink modes
+    if let Some(result) = handle_link_modes(src, &dest, opts) {
+        return result;
     }
 
     // Directory? Route to copy_dir
@@ -90,19 +111,16 @@ fn copy_file_with_pb(
     let src_meta = src_file.metadata()?;
     let src_size = src_meta.len();
 
-    // Try CoW clone first (skip if -X since clonefile copies xattrs)
+    // CoW clone (skip when -X because clonefile copies xattrs too)
     if !opts.skip_xattrs {
-        match probe.cow_attempt(src, &dest) {
-            CowResult::Cloned => {
-                if opts.preserve {
-                    preserve_metadata(src, &dest, &src_meta)?;
-                }
-                if let Some(bar) = pb {
-                    bar.inc(src_size);
-                }
-                return Ok(src_size);
+        if let CowResult::Cloned = probe.cow_attempt(src, &dest) {
+            if opts.preserve {
+                preserve_metadata(&dest, &src_meta)?;
             }
-            _ => {}
+            if let Some(bar) = pb {
+                bar.inc(src_size);
+            }
+            return Ok(src_size);
         }
     }
 
@@ -115,9 +133,6 @@ fn copy_file_with_pb(
         });
     }
 
-    // Create dest file. Force/interactive already handled by validate_file_op
-    // which removes existing file, so create_new should work.
-    // Fall back to create() if create_new fails with AlreadyExists (race edge case with force).
     let mut dest_file = match File::create_new(&dest) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -154,11 +169,8 @@ fn copy_file_with_pb(
     // -S sparse: detect and preserve holes
     let use_sparse = opts.preserve_sparse && is_sparse(&src_meta);
 
-    // clonefile failed -- try kernel-space copy (fcopyfile on macOS)
-    // If this also fails, fall back to manual buffered loop
     let result = (|| -> Result<u64, YoinkError> {
         let total_copied = if use_sparse {
-            // Sparse copy: manual loop that seeks over holes
             sparse_copy(&mut src_file, &mut dest_file, src_size, active_pb)?
         } else if opts.skip_xattrs {
             // Skip xattrs: can't use kernel_copy with COPYFILE_ALL, go manual
@@ -188,7 +200,7 @@ fn copy_file_with_pb(
 
         // -p preserve: timestamps + owner
         if opts.preserve {
-            preserve_metadata(src, &dest, &src_meta)?;
+            preserve_metadata(&dest, &src_meta)?;
         }
 
         Ok(total_copied)
@@ -260,22 +272,19 @@ fn sparse_copy(
             bar.inc(bytes_read as u64);
         }
     }
-    // Ensure file size is correct even if last block was a hole
-    if offset < src_size {
-        dest_file.set_len(src_size)?;
-    }
+    // Trailing hole: the loop won't write past it, so set final size explicitly
+    dest_file.set_len(src_size)?;
     dest_file.flush()?;
     Ok(copied)
 }
 
 fn is_sparse(meta: &fs::Metadata) -> bool {
-    // On Unix, a sparse file has blocks * 512 < size
-    let blocks = meta.blocks();
-    let block_bytes = blocks * 512;
+    // st_blocks is always in 512-byte units per POSIX, regardless of filesystem block size
+    let block_bytes = meta.blocks() * 512;
     block_bytes < meta.len()
 }
 
-fn preserve_metadata(_src: &Path, dest: &Path, meta: &fs::Metadata) -> Result<(), YoinkError> {
+fn preserve_metadata(dest: &Path, meta: &fs::Metadata) -> Result<(), YoinkError> {
     // Timestamps
     let atime = FileTime::from_last_access_time(meta);
     let mtime = FileTime::from_last_modification_time(meta);
@@ -332,13 +341,20 @@ fn copy_dir(
             true
         })
         .map(|e| {
-            let rel_path = e.path().strip_prefix(src).unwrap().to_path_buf();
+            let rel_path = e.path().strip_prefix(src).unwrap_or(e.path()).to_path_buf();
             let is_dir = e.file_type().is_dir();
             let is_symlink = e.path_is_symlink();
-            let size = if is_dir || is_symlink {
-                0
+            // Grab metadata now — into_path() below consumes the entry
+            let (size, permissions) = if is_dir {
+                let perms = e.metadata().ok().map(|m| m.permissions());
+                (0, perms)
+            } else if is_symlink {
+                (0, None)
             } else {
-                e.metadata().map(|m| m.len()).unwrap_or(0)
+                let meta = e.metadata().ok();
+                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let perms = meta.map(|m| m.permissions());
+                (size, perms)
             };
             DirEntry {
                 path: e.into_path(),
@@ -346,6 +362,7 @@ fn copy_dir(
                 size,
                 is_dir,
                 is_symlink,
+                permissions,
             }
         })
         .collect();
@@ -364,6 +381,12 @@ fn copy_dir(
             .to_string(),
     );
 
+    // Already printing verbose at dir level, don't double-print per file
+    let child_opts = CopyOptions {
+        verbose: false, // verbose already printed at dir level
+        ..opts.clone()
+    };
+
     for entry in &entries {
         let target = dest.join(&entry.rel_path);
 
@@ -371,35 +394,30 @@ fn copy_dir(
             eprintln!("{} -> {}", entry.path.display(), target.display());
         }
 
+        // Symlink: copy the link itself, not what it points to
         if entry.is_symlink && opts.symlink_mode == SymlinkMode::NoFollow {
-            // Copy symlink as symlink
             let link_target = fs::read_link(&entry.path)?;
             unix_symlink(&link_target, &target)?;
         } else if entry.is_dir {
             fs::create_dir_all(&target)?;
-            let dir_meta = fs::metadata(&entry.path)?;
-            fs::set_permissions(&target, dir_meta.permissions())?;
-            if opts.preserve {
-                preserve_metadata(&entry.path, &target, &dir_meta)?;
+            // Already have permissions from the scan, no extra stat needed
+            if let Some(perms) = &entry.permissions {
+                fs::set_permissions(&target, perms.clone())?;
             }
-        } else if opts.create_symlinks {
-            let abs_path = fs::canonicalize(&entry.path)?;
-            unix_symlink(&abs_path, &target)?;
-        } else if opts.create_hardlinks {
-            fs::hard_link(&entry.path, &target)?;
+            if opts.preserve {
+                let dir_meta = fs::metadata(&entry.path)?;
+                preserve_metadata(&target, &dir_meta)?;
+            }
+        } else if let Some(result) = handle_link_modes(&entry.path, &target, &child_opts) {
+            result?;
         } else {
-            // Make a child opts with NoClobber (validation already done at dir level)
-            let child_opts = CopyOptions {
-                verbose: false, // already printed above
-                ..opts.clone()
-            };
             copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb), &child_opts)?;
         }
     }
 
     if opts.preserve {
         let dir_meta = fs::metadata(src)?;
-        preserve_metadata(src, dest, &dir_meta)?;
+        preserve_metadata(dest, &dir_meta)?;
     }
 
     pb.finish_and_clear();
