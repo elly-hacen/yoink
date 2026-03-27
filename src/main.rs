@@ -2,13 +2,14 @@ use clap::Parser;
 use std::path::Path;
 use yoink::cli::{self, Cli, Commands};
 use yoink::clipboard::{self, Operation};
+use yoink::options::CopyOptions;
 use yoink::util::fmt_size;
 use yoink::{FsProbe, copy_file, create_probe, move_file};
 
-fn do_copy(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsProbe) -> bool {
-    match copy_file(src, dest, probe, parents) {
+fn do_copy(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> bool {
+    match copy_file(src, dest, probe, opts) {
         Ok(bytes) => {
-            let size = if human { fmt_size(bytes) } else { format!("{} bytes", bytes) };
+            let size = if opts.human { fmt_size(bytes) } else { format!("{} bytes", bytes) };
             println!("Copied {}", size);
             true
         }
@@ -19,10 +20,10 @@ fn do_copy(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsPr
     }
 }
 
-fn do_move(src: &Path, dest: &Path, human: bool, parents: bool, probe: &dyn FsProbe) -> bool {
-    match move_file(src, dest, probe, parents) {
+fn do_move(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> bool {
+    match move_file(src, dest, probe, opts) {
         Ok(bytes) => {
-            let size = if human { fmt_size(bytes) } else { format!("{} bytes", bytes) };
+            let size = if opts.human { fmt_size(bytes) } else { format!("{} bytes", bytes) };
             println!("Moved {}", size);
             true
         }
@@ -38,6 +39,7 @@ fn main() {
     let name = cli::bin_name();
     let force_move = name == "yx";
     let cli = Cli::parse();
+    let opts = cli.to_options();
 
     // Subcommands take priority
     if let Some(command) = cli.command {
@@ -52,8 +54,8 @@ fn main() {
                 };
                 clipboard::paste(
                     parsed,
-                    &|src, dest| do_copy(src, dest, false, false, &probe),
-                    &|src, dest| do_move(src, dest, false, false, &probe),
+                    &|src, dest| do_copy(src, dest, &opts, &probe),
+                    &|src, dest| do_move(src, dest, &opts, &probe),
                 );
             }
             Commands::List => clipboard::list(),
@@ -83,9 +85,9 @@ fn main() {
             let mut has_error = false;
             for src in &cli.src {
                 let ok = if is_move {
-                    do_move(src, &dest, cli.human, cli.parents, &probe)
+                    do_move(src, &dest, &opts, &probe)
                 } else {
-                    do_copy(src, &dest, cli.human, cli.parents, &probe)
+                    do_copy(src, &dest, &opts, &probe)
                 };
                 if !ok { has_error = true; }
             }
