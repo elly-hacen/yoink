@@ -114,6 +114,5 @@ impl SmoothProgress {
 impl Drop for SmoothProgress {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Relaxed);
-        // don't join in drop — finish() handles that
     }
 }
