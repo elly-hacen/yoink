@@ -1,4 +1,4 @@
-use super::progress::byte_progress_bar;
+use super::progress::{byte_progress_bar, SmoothProgress};
 use super::validate_file_op;
 use crate::error::CowResult;
 use crate::options::{CopyOptions, SymlinkMode};
@@ -179,15 +179,23 @@ fn copy_file_with_pb(
     // -S sparse: detect and preserve holes
     let use_sparse = opts.preserve_sparse && is_sparse(&src_meta);
 
+    // For kernel_copy: wrap the bar in SmoothProgress so the display interpolates
+    // smoothly between fcopyfile's chunky callbacks. Falls back to direct bar.inc()
+    // for small files or non-kernel paths.
+    let smooth = active_pb.and_then(|bar| SmoothProgress::new(bar, src_size));
+
     let result = (|| -> Result<u64, YoinkError> {
         let total_copied = if use_sparse {
             sparse_copy(&mut src_file, &mut dest_file, src_size, active_pb)?
         } else if opts.skip_xattrs {
-            // Skip xattrs: can't use kernel_copy with COPYFILE_ALL, go manual
             manual_copy(&mut src_file, &mut dest_file, active_pb)?
         } else {
             match platform::kernel_copy(&mut src_file, &mut dest_file, &mut |delta| {
-                if let Some(bar) = active_pb {
+                // If we have smooth interpolation, feed it the real delta.
+                // Otherwise fall back to direct bar update (small files).
+                if let Some(ref sp) = smooth {
+                    sp.report(delta);
+                } else if let Some(bar) = active_pb {
                     bar.inc(delta);
                 }
             }) {
@@ -200,6 +208,7 @@ fn copy_file_with_pb(
                     if let Some(bar) = active_pb {
                         bar.set_position(0);
                     }
+                    // Manual fallback doesn't need smooth — it already updates per-chunk
                     manual_copy(&mut src_file, &mut dest_file, active_pb)?
                 }
             }
@@ -215,6 +224,11 @@ fn copy_file_with_pb(
 
         Ok(total_copied)
     })();
+
+    // Stop the interpolation thread before clearing the bar
+    if let Some(sp) = smooth {
+        sp.finish();
+    }
 
     if let Some(bar) = own_pb {
         bar.finish_and_clear();
