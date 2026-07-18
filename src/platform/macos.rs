@@ -1,5 +1,6 @@
 use super::{FsInfo, FsProbe};
 use crate::error::{CowError, CowResult, NotAttemptedReason, YoinkError};
+use crate::util::parent_or_cwd;
 use nix::libc::{ENOTSUP, EPERM};
 use nix::libc::{c_char, c_int};
 use nix::sys::statfs::statfs;
@@ -62,9 +63,14 @@ impl MacOsProbe {
     }
 }
 
+/// Recover a poisoned cache lock by keeping the cached data.
+fn ignore_poison<T>(result: Result<T, std::sync::PoisonError<T>>) -> T {
+    result.unwrap_or_else(|e| e.into_inner())
+}
+
 impl FsProbe for MacOsProbe {
     fn detect(&self, path: &Path) -> Result<FsInfo, YoinkError> {
-        if let Some(info) = self.fs_cache.read().unwrap().get(path) {
+        if let Some(info) = ignore_poison(self.fs_cache.read()).get(path) {
             return Ok(info.clone());
         }
 
@@ -79,10 +85,7 @@ impl FsProbe for MacOsProbe {
                     fs_type: statfs.filesystem_type_name().to_string(),
                     dev_id,
                 };
-                self.fs_cache
-                    .write()
-                    .unwrap()
-                    .insert(path.to_path_buf(), info.clone());
+                ignore_poison(self.fs_cache.write()).insert(path.to_path_buf(), info.clone());
                 Ok(info)
             }
 
@@ -92,42 +95,41 @@ impl FsProbe for MacOsProbe {
         }
     }
 
-    /// An instant CoW clone: detect filesystems, check cache, call clonefile().
-    /// Falls through gracefully so the caller can fall back to buffered copy.
+    /// Try clonefile and return a structured reason when the caller should fall back.
     fn cow_attempt(&self, src: &Path, dest: &Path) -> CowResult {
-        // Detect filesystem info for both paths (need dev_id for volume comparison)
-        let src_info = match self.detect(src.parent().unwrap_or(Path::new("."))) {
+        // Use the source file device, matching clonefile's symlink-following behavior.
+        let src_dev = match metadata(src) {
+            Ok(meta) => meta.dev(),
+            Err(_) => return CowResult::NotAttempted(NotAttemptedReason::UnsupportedFs),
+        };
+
+        // Destination does not exist yet, so probe its parent.
+        let dest_info = match self.detect(parent_or_cwd(dest)) {
             Ok(fsinfo) => fsinfo,
             Err(_) => return CowResult::NotAttempted(NotAttemptedReason::UnsupportedFs),
         };
 
-        // Detect dest's PARENT — dest doesn't exist yet
-        let dest_parent = dest.parent().unwrap_or(Path::new("."));
-        let dest_info = match self.detect(dest_parent) {
-            Ok(fsinfo) => fsinfo,
-            Err(_) => return CowResult::NotAttempted(NotAttemptedReason::UnsupportedFs),
-        };
-
-        // CoW only works on the same volume — different devices can't share blocks
-        if src_info.dev_id != dest_info.dev_id {
+        // CoW clones require source and destination on the same device.
+        if src_dev != dest_info.dev_id {
             return CowResult::NotAttempted(NotAttemptedReason::DifferentVolume);
         }
 
-        // Skip syscall if this device already failed (e.g. FAT32 USB drive)
-        if let Some(cached_error) = self.cow_cache.read().unwrap().get(&src_info.dev_id) {
+        // Skip clonefile on devices already known not to support it.
+        if let Some(cached_error) = ignore_poison(self.cow_cache.read()).get(&src_dev) {
             return CowResult::NotAttempted(NotAttemptedReason::CachedFailure(
                 cached_error.clone(),
             ));
         }
 
-        // clonefile() — instant on APFS, cache failure for next time
+        // clonefile is instant on APFS.
         match self.try_clonefile(src, dest) {
             Ok(()) => CowResult::Cloned,
             Err(cow_error) => {
-                self.cow_cache
-                    .write()
-                    .unwrap()
-                    .insert(src_info.dev_id, cow_error.clone());
+                // ENOTSUP is device-wide. EPERM and other errors are per-file,
+                // so do not poison the device cache for them.
+                if matches!(cow_error, CowError::NotSupported) {
+                    ignore_poison(self.cow_cache.write()).insert(src_dev, cow_error.clone());
+                }
                 CowResult::Failed(cow_error)
             }
         }
@@ -140,9 +142,11 @@ const COPYFILE_STATE_STATUS_CTX: u32 = 7;
 const COPYFILE_STATE_COPIED: u32 = 8;
 const COPYFILE_COPY_DATA: c_int = 4;
 const COPYFILE_PROGRESS: c_int = 4;
+const COPYFILE_ERR: c_int = 3;
 const COPYFILE_CONTINUE: c_int = 0;
+const COPYFILE_QUIT: c_int = 2;
 
-// kernel copy
+// fcopyfile state wrapper.
 struct CopyfileStateGuard(*mut c_void);
 impl Drop for CopyfileStateGuard {
     fn drop(&mut self) {
@@ -151,12 +155,11 @@ impl Drop for CopyfileStateGuard {
 }
 
 struct KernelCopyCtx<'a> {
-    on_progress: &'a mut dyn FnMut(u64), // raw pointer to the Rust closure that updates the progress bar
-    last_reported: u64, // tracks cumulative bytes so we can compute the delta each callback
+    on_progress: &'a mut dyn FnMut(u64), // Called with byte deltas from fcopyfile.
+    last_reported: u64, // Last cumulative count returned by copyfile_state_get.
 }
 
-/// C callback invoked by fcopyfile during data copy.
-/// Reads cumulative bytes from state, computes delta, calls Rust closure.
+/// fcopyfile progress callback. Converts kernel cumulative bytes into deltas.
 unsafe extern "C" fn fcopy_progress_db(
     what: c_int,
     stage: c_int,
@@ -165,17 +168,25 @@ unsafe extern "C" fn fcopy_progress_db(
     _dst: *const c_char,
     ctx: *mut c_void,
 ) -> c_int {
+    // On read or write error, tell fcopyfile to abort and return the error.
+    if stage == COPYFILE_ERR {
+        return COPYFILE_QUIT;
+    }
     if what == COPYFILE_COPY_DATA && stage == COPYFILE_PROGRESS && !ctx.is_null() {
         unsafe {
             let ctx = &mut *(ctx as *mut KernelCopyCtx);
             let mut bytes_copied: i64 = 0;
-            copyfile_state_get(
+            if copyfile_state_get(
                 state,
                 COPYFILE_STATE_COPIED,
                 &mut bytes_copied as *mut i64 as *mut c_void,
-            );
-            let current = bytes_copied as u64;
-            let delta = current - ctx.last_reported;
+            ) != 0
+            {
+                return COPYFILE_CONTINUE;
+            }
+            // Do not let arithmetic panic across the C callback boundary.
+            let current = bytes_copied.max(0) as u64;
+            let delta = current.saturating_sub(ctx.last_reported);
             if delta > 0 {
                 (ctx.on_progress)(delta);
                 ctx.last_reported = current;
@@ -222,7 +233,18 @@ pub fn kernel_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) ->
             return Err(io::Error::last_os_error());
         }
 
-        let src_len = src.metadata()?.len();
-        Ok(src_len)
+        // Prefer the kernel's final byte count. Source metadata is only a
+        // fallback because the copy already succeeded.
+        let mut copied: i64 = -1;
+        if copyfile_state_get(
+            state.0,
+            COPYFILE_STATE_COPIED,
+            &mut copied as *mut i64 as *mut c_void,
+        ) == 0
+            && copied >= 0
+        {
+            return Ok(copied as u64);
+        }
+        Ok(src.metadata().map(|m| m.len()).unwrap_or(0))
     }
 }

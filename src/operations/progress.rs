@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// progress bar for byte-based operations (file copy)
+/// Progress bar for byte copy operations.
 pub fn byte_progress_bar(total_bytes: u64) -> ProgressBar {
     let pb = ProgressBar::new(total_bytes);
     pb.set_style(
@@ -16,7 +16,7 @@ pub fn byte_progress_bar(total_bytes: u64) -> ProgressBar {
     pb
 }
 
-/// spinner for scanning directories
+/// Spinner used while scanning directories.
 pub fn scan_spinner(msg: &str) -> ProgressBar {
     let pb = ProgressBar::new_spinner();
     pb.set_style(
@@ -29,27 +29,23 @@ pub fn scan_spinner(msg: &str) -> ProgressBar {
     pb
 }
 
-/// Smooth progress wrapper. Sits between fcopyfile's chunky callbacks and the
-/// actual progress bar. A render thread interpolates the display position toward
-/// the real position using exponential lerp — bar moves smoothly, never jumps,
-/// never goes backwards, never overshoots.
+/// Smooths sparse fcopyfile progress callbacks.
+/// The copy path reports real byte counts; a render thread moves the bar toward them.
 pub struct SmoothProgress {
     actual_pos: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
     render_thread: Option<std::thread::JoinHandle<()>>,
 }
 
-// How fast the display chases the actual position.
-// Higher = snappier. 5.0 means ~converges in 1 second.
+// Higher values make the display catch up faster.
 const LERP_RATE: f64 = 5.0;
-// Render tick interval
+// 50 ms is 20 updates per second.
 const TICK_MS: u64 = 50;
-// Don't bother with smooth interpolation under this size
-const MIN_SMOOTH_SIZE: u64 = 10 * 1024 * 1024; // 10MB
+// Small files finish before smoothing helps.
+const MIN_SMOOTH_SIZE: u64 = 15 * 1024 * 1024; // 15MB
 
 impl SmoothProgress {
-    /// Wrap a ProgressBar with smooth interpolation.
-    /// For small files (< 10MB), returns None — just use bar.inc() directly.
+    /// Wrap a ProgressBar with smoothing. Small files use direct bar updates.
     pub fn new(pb: &ProgressBar, total: u64) -> Option<Self> {
         if total < MIN_SMOOTH_SIZE {
             return None;
@@ -57,6 +53,10 @@ impl SmoothProgress {
 
         let actual_pos = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
+
+        // During a directory copy the bar is shared and already part-way
+        // along; this file's progress renders relative to that base.
+        let base = pb.position();
 
         let pb_clone = pb.clone();
         let actual_clone = Arc::clone(&actual_pos);
@@ -69,22 +69,24 @@ impl SmoothProgress {
 
             loop {
                 if done_clone.load(Ordering::Relaxed) {
-                    // snap to final position
-                    pb_clone.set_position(total);
+                    // Snap to actual progress on exit so failed copies do
+                    // not show as complete.
+                    let actual = actual_clone.load(Ordering::Relaxed).min(total);
+                    pb_clone.set_position(base + actual);
                     break;
                 }
 
                 let actual = actual_clone.load(Ordering::Relaxed) as f64;
 
-                // exponential lerp: display chases actual, can't overshoot
+                // Exponential lerp: display chases actual.
                 // display = actual + (display - actual) * e^(-rate * dt)
                 let decay = (-LERP_RATE * dt).exp();
                 display_pos = actual + (display_pos - actual) * decay;
 
-                // clamp: never go backwards, never exceed total
+                // Keep rendered progress inside this file's bounds.
                 display_pos = display_pos.max(0.0).min(total_f);
 
-                pb_clone.set_position(display_pos as u64);
+                pb_clone.set_position(base + display_pos as u64);
 
                 std::thread::sleep(Duration::from_millis(TICK_MS));
             }
@@ -97,22 +99,26 @@ impl SmoothProgress {
         })
     }
 
-    /// Called by fcopyfile callback — just stores the real position, no bar update.
+    /// Record bytes reported by fcopyfile. The render thread owns the bar.
     pub fn report(&self, delta: u64) {
         self.actual_pos.fetch_add(delta, Ordering::Relaxed);
     }
 
-    /// Signal the render thread to stop and wait for it.
-    pub fn finish(mut self) {
-        self.done.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.render_thread.take() {
-            let _ = handle.join();
-        }
+    /// Reset when kernel copy fails and manual copy starts over.
+    pub fn reset(&self) {
+        self.actual_pos.store(0, Ordering::Relaxed);
     }
+
+    /// Consume self so Drop joins the render thread.
+    pub fn finish(self) {}
 }
 
 impl Drop for SmoothProgress {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Relaxed);
+        // Join before the caller clears or replaces the bar.
+        if let Some(handle) = self.render_thread.take() {
+            let _ = handle.join();
+        }
     }
 }

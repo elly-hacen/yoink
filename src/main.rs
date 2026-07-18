@@ -4,7 +4,8 @@ use yoink::cli::{self, Cli, Commands};
 use yoink::clipboard::{self, Operation};
 use yoink::options::CopyOptions;
 use yoink::util::{die, fmt_size};
-use yoink::{FsProbe, copy_file, create_probe, move_file};
+use yoink::operations::explicit_dir_intent;
+use yoink::{FsProbe, YoinkError, copy_file, create_probe, move_file};
 
 fn do_copy(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> bool {
     match copy_file(src, dest, probe, opts) {
@@ -57,7 +58,9 @@ fn main() {
             }
             Commands::List => clipboard::list(),
             Commands::Clear => {
-                match clipboard::clear() {
+                // Clear under lock so another process cannot restore old
+                // clipboard state with a later save.
+                match clipboard::clear_locked() {
                     Ok(()) => println!("Clipboard cleared"),
                     Err(e) => die(e),
                 }
@@ -75,6 +78,23 @@ fn main() {
 
     match cli.dest {
         Some(dest) => {
+            // Multiple sources require a directory target. Otherwise every
+            // source would resolve to the same destination.
+            // A trailing separator with -p is enough because validation
+            // creates the directory.
+            let dir_dest = dest.is_dir() || (opts.parents && explicit_dir_intent(&dest));
+            if cli.src.len() > 1 && !dir_dest {
+                // This is clearer than "not a directory" when the target
+                // does not exist.
+                if !dest.exists() {
+                    die(format!(
+                        "destination '{}' doesn't exist; end it with '{}' and pass -p to create it",
+                        dest.display(),
+                        std::path::MAIN_SEPARATOR
+                    ));
+                }
+                die(YoinkError::NotADirectory { file: dest.clone() });
+            }
             let mut has_error = false;
             for src in &cli.src {
                 let ok = if is_move {

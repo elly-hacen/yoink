@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(name = "yoink", about = "Smarter, faster cp & mv -- CoW cloning")]
+#[command(name = "yoink", about = "Smarter, faster cp & mv -- CoW cloning", args_conflicts_with_subcommands = true)]
 pub struct Cli {
     /// Source file path(s)
     pub src: Vec<PathBuf>,
@@ -17,11 +17,11 @@ pub struct Cli {
     pub r#move: bool,
 
     /// Force overwrite existing files
-    #[arg(short = 'f', long = "force")]
+    #[arg(short = 'f', long = "force", overrides_with = "interactive")]
     pub force: bool,
 
     /// Prompt before overwriting
-    #[arg(short = 'i', long = "interactive")]
+    #[arg(short = 'i', long = "interactive", overrides_with = "force")]
     pub interactive: bool,
 
     /// Show each file as it's copied/moved
@@ -41,7 +41,7 @@ pub struct Cli {
     pub parents: bool,
 
     /// Create symbolic links instead of copying
-    #[arg(short = 's', long = "symlink")]
+    #[arg(short = 's', long = "symlink", conflicts_with = "create_hardlinks")]
     pub create_symlinks: bool,
 
     /// Create hard links instead of copying
@@ -69,11 +69,11 @@ pub struct Cli {
     pub preserve_sparse: bool,
 
     /// Follow symlinks on command line only (with directory copy)
-    #[arg(long = "follow-cli")]
+    #[arg(long = "follow-cli", overrides_with = "follow_all_symlinks")]
     pub follow_cli_symlinks: bool,
 
     /// Follow all symlinks (with directory copy)
-    #[arg(short = 'L', long = "follow")]
+    #[arg(short = 'L', long = "follow", overrides_with = "follow_cli_symlinks")]
     pub follow_all_symlinks: bool,
 
     #[command(subcommand)]
@@ -112,12 +112,16 @@ impl Cli {
             parents: self.parents,
             human: self.human,
             no_follow_target: self.no_follow_target,
+            sync: false,
         };
 
-        // -a (archive) implies preserve + NoFollow
+        // Archive mode preserves metadata and copies symlinks as links
+        // unless the user explicitly asked to follow them.
         if self.archive {
             opts.preserve = true;
-            opts.symlink_mode = SymlinkMode::NoFollow;
+            if !self.follow_all_symlinks && !self.follow_cli_symlinks {
+                opts.symlink_mode = SymlinkMode::NoFollow;
+            }
         }
 
         opts
@@ -141,15 +145,27 @@ pub enum Commands {
 }
 
 pub fn bin_name() -> String {
-    std::env::args()
+    // Use args_os so a non-UTF8 argv[0] cannot panic.
+    // Match the real executable name. file_stem("yx.backup") returns "yx",
+    // which would make the copy alias behave like the move alias.
+    // Strip only ".exe" for Windows aliases.
+    std::env::args_os()
         .next()
         .and_then(|arg| {
-            Path::new(&arg)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
+            let name = Path::new(&arg).file_name()?.to_string_lossy().to_string();
+            let stripped = match name.get(name.len().wrapping_sub(4)..) {
+                Some(tail) if tail.eq_ignore_ascii_case(".exe") => {
+                    name[..name.len() - 4].to_string()
+                }
+                _ => name,
+            };
+            Some(stripped)
         })
         .unwrap_or_else(|| "yoink".to_string())
 }
+
+// Keep range expressions from allocating huge vectors.
+const MAX_INDEX: usize = 10_000;
 
 /// Parse index expressions into a flat Vec<usize>
 /// Supports: "0" "1,2,3" "0..3" "..3"
@@ -161,23 +177,32 @@ pub fn parse_indexes(args: &[String]) -> Result<Vec<usize>, String> {
             if part.is_empty() {
                 continue;
             }
-            if let Some(range) = part.strip_prefix("..") {
-                // ..3 -> 0,1,2,3
-                let end: usize = range.parse().map_err(|_| format!("invalid index: {}", part))?;
-                result.extend(0..=end);
-            } else if part.contains("..") {
-                // 0..3 -> 0,1,2,3
-                let parts: Vec<&str> = part.split("..").collect();
-                if parts.len() != 2 {
-                    return Err(format!("invalid range: {}", part));
+            // "0..3" has an explicit start. "..3" starts at 0.
+            if let Some((start_str, end_str)) = part.split_once("..") {
+                let start: usize = if start_str.is_empty() {
+                    0
+                } else {
+                    start_str.parse().map_err(|_| format!("invalid index: {}", start_str))?
+                };
+                let end: usize = end_str.parse().map_err(|_| format!("invalid index: {}", end_str))?;
+                if start > end {
+                    return Err(format!("invalid range: {} (start is after end)", part));
                 }
-                let start: usize = parts[0].parse().map_err(|_| format!("invalid index: {}", parts[0]))?;
-                let end: usize = parts[1].parse().map_err(|_| format!("invalid index: {}", parts[1]))?;
+                if end > MAX_INDEX {
+                    return Err(format!("index too large: {} (max {})", end, MAX_INDEX));
+                }
                 result.extend(start..=end);
             } else {
-                // single number
+                // Plain index.
                 let idx: usize = part.parse().map_err(|_| format!("invalid index: {}", part))?;
+                if idx > MAX_INDEX {
+                    return Err(format!("index too large: {} (max {})", idx, MAX_INDEX));
+                }
                 result.push(idx);
+            }
+            // Cap the total too, so repeated ranges cannot multiply memory use.
+            if result.len() > MAX_INDEX {
+                return Err(format!("too many indexes (max {})", MAX_INDEX));
             }
         }
     }

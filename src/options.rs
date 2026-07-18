@@ -35,6 +35,9 @@ pub struct CopyOptions {
     pub parents: bool,
     pub human: bool,
     pub no_follow_target: bool,
+    /// fsync the destination after writing. Cross-device move enables this
+    /// before deleting the source.
+    pub sync: bool,
 }
 
 impl Default for CopyOptions {
@@ -52,12 +55,13 @@ impl Default for CopyOptions {
             parents: false,
             human: false,
             no_follow_target: false,
+            sync: false,
         }
     }
 }
 
 impl CopyOptions {
-    /// Prompt user "overwrite <path>? (y/n)" — returns true if yes
+    /// Prompt before overwrite. Only exact "y" or "yes" confirms.
     pub fn confirm_overwrite(&self, path: &Path) -> bool {
         if self.overwrite != OverwriteMode::Interactive {
             return self.overwrite == OverwriteMode::Force;
@@ -66,7 +70,9 @@ impl CopyOptions {
         io::stderr().flush().ok();
         let mut input = String::new();
         if io::stdin().read_line(&mut input).is_ok() {
-            input.trim().starts_with(['y', 'Y'])
+            // Do not accept words like "yellow" as yes.
+            let answer = input.trim().to_lowercase();
+            answer == "y" || answer == "yes"
         } else {
             false
         }

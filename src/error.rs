@@ -2,9 +2,9 @@ use std::io;
 use std::path::PathBuf;
 use thiserror::Error;
 
-// ── CoW Error Types ──
+// CoW error types
 
-/// Structured CoW errors — specific enough to branch on, cacheable per dev_id
+/// CoW errors specific enough for fallback and per-device caching.
 #[derive(Debug, Clone)]
 pub enum CowError {
     NotSupported,
@@ -15,7 +15,7 @@ pub enum CowError {
     KernelRefused { errno: i32 },
 }
 
-/// Why CoW was not attempted — structured for branching and testing
+/// Why CoW was skipped before calling clonefile.
 #[derive(Debug)]
 pub enum NotAttemptedReason {
     DifferentVolume,
@@ -23,8 +23,7 @@ pub enum NotAttemptedReason {
     CachedFailure(CowError),
 }
 
-/// Result of cow_attempt() — returned by FsProbe::cow_attempt()
-/// Caller does NOT manage cache.
+/// Result from FsProbe::cow_attempt. Callers do not manage the CoW cache.
 #[derive(Debug)]
 pub enum CowResult {
     Cloned,
@@ -32,7 +31,7 @@ pub enum CowResult {
     Failed(CowError),
 }
 
-// ── Main Error Type ──
+// Main error type
 
 #[derive(Error, Debug)]
 pub enum YoinkError {
@@ -50,7 +49,7 @@ pub enum YoinkError {
     SourceIsDestination { path: PathBuf },
 
     // Destination Problems
-    #[error("Cannot copy {src} to {dest}: destination already exists")]
+    #[error("Destination '{dest}' already exists (source: '{src}')")]
     DestinationExists { src: PathBuf, dest: PathBuf },
 
     #[error("Parent directory '{directory}' doesn't exist")]
@@ -77,7 +76,7 @@ pub enum YoinkError {
     CrossDevice { src: PathBuf, dest: PathBuf },
 
     // CoW Errors
-    #[error("CoW clone failed for '{src}' -> '{dest}'")]
+    #[error("CoW clone failed for '{src}' -> '{dest}': {error:?}")]
     CoWCloneFailed {
         src: PathBuf,
         dest: PathBuf,
@@ -87,6 +86,12 @@ pub enum YoinkError {
     // Clipboard Errors
     #[error("Clipboard is empty")]
     ClipboardEmpty,
+
+    #[error("Clipboard file is corrupt: '{path}', run 'yoink clear' to reset it")]
+    ClipboardCorrupt { path: PathBuf },
+
+    #[error("Could not locate the user cache directory")]
+    CacheDirNotFound,
 
     #[error("Clipboard item missing: {path}")]
     ClipboardItemMissing { path: PathBuf },
