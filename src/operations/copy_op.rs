@@ -231,7 +231,12 @@ fn copy_file_with_pb(
                     bar.inc(delta);
                 }
             }) {
-                Ok(bytes) => bytes,
+                Ok(bytes) => {
+                    if let Some(ref sp) = smooth {
+                        sp.set_actual(bytes);
+                    }
+                    bytes
+                }
                 Err(kernel_err) => {
                     eprintln!("kernel_copy failed ({}), falling back to manual copy", kernel_err);
                     src_file.seek(io::SeekFrom::Start(0))?;
