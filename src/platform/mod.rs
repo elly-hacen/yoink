@@ -1,3 +1,6 @@
+//! Platform abstraction: filesystem probing for CoW decisions and the
+//! kernel-assisted copy engine, with one implementation per OS.
+
 use crate::error::{CowResult, YoinkError};
 use std::{fs::File, io, path::Path};
 
@@ -10,29 +13,30 @@ pub mod linux;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
-// Filesystem information
-
 /// Filesystem information used for CoW decisions.
 #[derive(Debug, Clone)]
 pub struct FsInfo {
-    /// Device ID for same-volume checks
+    /// Device ID for same-volume checks.
     pub dev_id: u64,
 }
 
-// Filesystem probe trait
-
 /// Probe interface for real platform logic and test doubles.
-/// FsProbe owns CoW detection, caching, and clone attempts.
+/// `FsProbe` owns CoW detection, caching, and clone attempts.
 pub trait FsProbe {
+    /// Filesystem facts for `path`, cached per path.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors from statting `path`.
     fn fs_info(&self, path: &Path) -> Result<FsInfo, YoinkError>;
 
     /// Single entry point for CoW checks, cache lookup, and clone attempts.
+    /// Not attempting (wrong device, cached failure) is a normal outcome,
+    /// which is why this returns [`CowResult`] rather than `Result`.
     fn try_cow_clone(&self, src: &Path, dest: &Path) -> CowResult;
 }
 
-// Platform probe constructor
-
-/// Returns the platform-specific FsProbe implementation.
+/// The [`FsProbe`] implementation for the current platform.
 pub fn create_probe() -> impl FsProbe {
     #[cfg(target_os = "macos")]
     {
@@ -53,6 +57,11 @@ pub fn create_probe() -> impl FsProbe {
 /// Copy file contents (and xattrs, plus ACLs when `copy_acl`) between open
 /// handles using the platform's fastest mechanism. Does NOT copy mode or
 /// timestamps; the caller applies those uniformly across all engines.
+///
+/// # Errors
+///
+/// `ErrorKind::Unsupported` on platforms without a kernel engine (the
+/// caller falls back to the manual copy), or the raw OS error otherwise.
 pub fn kernel_copy(
     src: &File,
     dest: &File,
