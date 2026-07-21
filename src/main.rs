@@ -2,17 +2,30 @@ use clap::Parser;
 use std::path::Path;
 use yoink::cli::{self, Cli, Commands};
 use yoink::clipboard::{self, Operation};
+use yoink::operations::has_explicit_dir_intent;
 use yoink::options::CopyOptions;
-use yoink::util::{die, fmt_size};
-use yoink::operations::explicit_dir_intent;
-use yoink::{FsProbe, YoinkError, copy_file, create_probe, move_file};
+use yoink::util::{die, format_size};
+use yoink::{FsProbe, YoinkError, copy_path, move_path};
 
-fn do_copy(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> bool {
-    match copy_file(src, dest, probe, opts) {
-        Ok(bytes) => {
-            let size = if opts.human { fmt_size(bytes) } else { format!("{} bytes", bytes) };
-            println!("Copied {}", size);
-            true
+fn copy_and_report(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> bool {
+    match copy_path(src, dest, probe, opts) {
+        Ok(outcome) => {
+            match outcome.bytes {
+                Some(bytes) => println!("Copied {}", format_size(bytes, opts.human)),
+                // A whole-tree CoW clone; the size was not computed.
+                None => println!("Copied (CoW clone)"),
+            }
+            if outcome.skipped > 0 {
+                let plural = if outcome.skipped == 1 {
+                    "entry was"
+                } else {
+                    "entries were"
+                };
+                eprintln!("Warning: {} {} not copied", outcome.skipped, plural);
+            }
+            // Like cp: copy what can be copied, but exit nonzero when
+            // anything was skipped.
+            outcome.skipped == 0
         }
         Err(e) => {
             eprintln!("Error: {}", e);
@@ -21,11 +34,14 @@ fn do_copy(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> 
     }
 }
 
-fn do_move(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> bool {
-    match move_file(src, dest, probe, opts) {
+fn move_and_report(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> bool {
+    match move_path(src, dest, probe, opts) {
         Ok(bytes) => {
-            let size = if opts.human { fmt_size(bytes) } else { format!("{} bytes", bytes) };
-            println!("Moved {}", size);
+            match bytes {
+                Some(bytes) => println!("Moved {}", format_size(bytes, opts.human)),
+                // Directory rename; not walked just to report a size.
+                None => println!("Moved"),
+            }
             true
         }
         Err(e) => {
@@ -36,35 +52,48 @@ fn do_move(src: &Path, dest: &Path, opts: &CopyOptions, probe: &dyn FsProbe) -> 
 }
 
 fn main() {
-    let probe = create_probe();
+    let probe = yoink::create_probe();
     let name = cli::bin_name();
     let force_move = name == "yx";
     let cli = Cli::parse();
-    let opts = cli.to_options();
 
     // Subcommands take priority
     if let Some(command) = cli.command {
         match command {
-            Commands::Paste { indexes } => {
+            Commands::Paste {
+                indexes,
+                force,
+                interactive,
+                verbose,
+                preserve,
+                human,
+            } => {
+                let opts = cli::paste_options(force, interactive, verbose, preserve, human);
                 let parsed = match cli::parse_indexes(&indexes) {
                     Ok(idx) => idx,
                     Err(e) => die(e),
                 };
-                clipboard::paste(
+                let result = clipboard::paste(
                     parsed,
-                    &|src, dest| do_copy(src, dest, &opts, &probe),
-                    &|src, dest| do_move(src, dest, &opts, &probe),
+                    &|src, dest| copy_and_report(src, dest, &opts, &probe),
+                    &|src, dest| move_and_report(src, dest, &opts, &probe),
                 );
-            }
-            Commands::List => clipboard::list(),
-            Commands::Clear => {
-                // Clear under lock so another process cannot restore old
-                // clipboard state with a later save.
-                match clipboard::clear_locked() {
-                    Ok(()) => println!("Clipboard cleared"),
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => std::process::exit(1),
                     Err(e) => die(e),
                 }
             }
+            Commands::List => match clipboard::list() {
+                Ok(()) => {}
+                // An empty clipboard is a normal state, not an error.
+                Err(YoinkError::ClipboardEmpty) => println!("Clipboard is empty"),
+                Err(e) => die(e),
+            },
+            Commands::Clear => match clipboard::clear() {
+                Ok(()) => println!("Clipboard cleared"),
+                Err(e) => die(e),
+            },
         }
         return;
     }
@@ -75,6 +104,7 @@ fn main() {
     }
 
     let is_move = force_move || cli.r#move;
+    let opts = cli.to_options();
 
     match cli.dest {
         Some(dest) => {
@@ -82,7 +112,7 @@ fn main() {
             // source would resolve to the same destination.
             // A trailing separator with -p is enough because validation
             // creates the directory.
-            let dir_dest = dest.is_dir() || (opts.parents && explicit_dir_intent(&dest));
+            let dir_dest = dest.is_dir() || (opts.parents && has_explicit_dir_intent(&dest));
             if cli.src.len() > 1 && !dir_dest {
                 // This is clearer than "not a directory" when the target
                 // does not exist.
@@ -98,17 +128,28 @@ fn main() {
             let mut has_error = false;
             for src in &cli.src {
                 let ok = if is_move {
-                    do_move(src, &dest, &opts, &probe)
+                    move_and_report(src, &dest, &opts, &probe)
                 } else {
-                    do_copy(src, &dest, &opts, &probe)
+                    copy_and_report(src, &dest, &opts, &probe)
                 };
-                if !ok { has_error = true; }
+                if !ok {
+                    has_error = true;
+                }
             }
-            if has_error { std::process::exit(1); }
+            if has_error {
+                std::process::exit(1);
+            }
         }
         None => {
-            let operation = if is_move { Operation::Cut } else { Operation::Copy };
-            clipboard::stage(cli.src, operation);
+            let operation = if is_move {
+                Operation::Cut
+            } else {
+                Operation::Copy
+            };
+            match clipboard::stage(cli.src, operation) {
+                Ok(()) => println!("Staged for {}", operation.label()),
+                Err(e) => die(e),
+            }
         }
     }
 }
