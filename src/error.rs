@@ -23,7 +23,7 @@ pub enum NotAttemptedReason {
     CachedFailure(CowError),
 }
 
-/// Result from FsProbe::cow_attempt. Callers do not manage the CoW cache.
+/// Result from FsProbe::try_cow_clone. Callers do not manage the CoW cache.
 #[derive(Debug)]
 pub enum CowResult {
     Cloned,
@@ -52,14 +52,17 @@ pub enum YoinkError {
     #[error("Destination '{dest}' already exists (source: '{src}')")]
     DestinationExists { src: PathBuf, dest: PathBuf },
 
-    #[error("Parent directory '{directory}' doesn't exist")]
-    DestinationNotFound { directory: PathBuf },
-
     #[error("'{directory}' doesn't exist, pass --parents (-p) to create it")]
     ParentNotFound { directory: PathBuf },
 
     #[error("Can't write to destination {destination}")]
     DestinationReadOnly { destination: PathBuf },
+
+    #[error("Cannot overwrite directory '{dest}' with non-directory '{src}'")]
+    OverwriteDirWithNonDir { src: PathBuf, dest: PathBuf },
+
+    #[error("Cannot overwrite non-directory '{dest}' with directory '{src}'")]
+    OverwriteNonDirWithDir { src: PathBuf, dest: PathBuf },
 
     // Permission Error
     #[error("Permission denied ({operation}): {path}")]
@@ -69,18 +72,19 @@ pub enum YoinkError {
     },
 
     // Disk/Space Errors
-    #[error("Not enough space: need {required} bytes, only {available} available")]
+    #[error(
+        "Not enough space: need {required} bytes, only {available} available (1GB safety reserve)"
+    )]
     NotEnoughSpace { required: u64, available: u64 },
 
-    #[error("Source '{src}' & destination '{dest}' on different volumes")]
-    CrossDevice { src: PathBuf, dest: PathBuf },
-
-    // CoW Errors
-    #[error("CoW clone failed for '{src}' -> '{dest}': {error:?}")]
-    CoWCloneFailed {
+    // Move Errors
+    #[error(
+        "refusing to delete '{src}': {skipped} entries were not copied (special or filtered files); copied data remains at '{dest}'"
+    )]
+    MoveIncomplete {
         src: PathBuf,
         dest: PathBuf,
-        error: CowError,
+        skipped: usize,
     },
 
     // Clipboard Errors
@@ -90,31 +94,18 @@ pub enum YoinkError {
     #[error("Clipboard file is corrupt: '{path}', run 'yoink clear' to reset it")]
     ClipboardCorrupt { path: PathBuf },
 
+    #[error("clipboard already staged for {staged}; paste it or run 'yoink clear' first")]
+    ClipboardOperationMismatch { staged: &'static str },
+
     #[error("Could not locate the user cache directory")]
     CacheDirNotFound,
-
-    #[error("Clipboard item missing: {path}")]
-    ClipboardItemMissing { path: PathBuf },
-
-    #[error("Clipboard item modified since cut: {path}")]
-    ClipboardItemModified { path: PathBuf },
-
-    // Filesystem Detection
-    #[error("Failed to detect filesystem for: {path}")]
-    FilesystemDetectionFailed { path: PathBuf },
 
     // Operation Errors
     #[error("User cancelled the operation")]
     Cancelled,
 
-    #[error("Operation was interrupted (SIGINT)")]
-    Interrupted,
-
-    #[error("Path contains invalid characters: '{path}'")]
-    InvalidPath { path: String },
-
-    #[error("Path too long '({len}) bytes', max 1024: '{path}'")]
-    PathTooLong { path: String, len: usize },
+    #[error("Invalid path: '{path}'")]
+    InvalidPath { path: PathBuf },
 
     // IO Wrapper
     #[error("IO error: {0}")]
