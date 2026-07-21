@@ -1,3 +1,6 @@
+//! Shared operation plumbing: destination planning, overwrite policy, and
+//! path helpers used by both the copy and move engines.
+
 use crate::YoinkError;
 use crate::options::{CopyOptions, OverwriteMode};
 use std::{
@@ -33,9 +36,19 @@ pub(crate) fn remove_dest(dest: &Path) -> Result<(), YoinkError> {
     Ok(())
 }
 
-/// Shared validation for both copy and move operations.
-/// Returns (resolved_dest, overwrite_plan) on success. Never mutates the
-/// destination itself; removal is the operation's job (see OverwritePlan).
+/// Resolve and validate a copy or move: returns the real destination path
+/// and the [`OverwritePlan`] for anything already there.
+///
+/// Never removes the destination itself; executing the plan is the
+/// operation's job, at the latest safe moment. With `-p` this creates
+/// missing destination parents, and with `-i` it prompts the user.
+///
+/// # Errors
+///
+/// Missing or unreadable sources, self-copy aliases (`./x` vs `x`, hard
+/// links, case-insensitive matches), a source nested in the destination or
+/// vice versa, missing parents without `-p`, refused overwrites, and
+/// directory/non-directory replacement mismatches.
 pub fn plan_file_op(
     src: &Path,
     dest: &Path,
@@ -112,10 +125,8 @@ pub fn plan_file_op(
         });
     }
 
-    // 2. Resolve dest parent
     let parent = resolve_dest_parent(&dest)?;
 
-    // 3. Parent exists and is a directory?
     if parent.exists() && !parent.is_dir() {
         return Err(YoinkError::NotADirectory {
             file: parent.clone(),
@@ -173,11 +184,11 @@ pub fn plan_file_op(
     Ok((dest, plan))
 }
 
-/// Like fs::canonicalize, but works for paths that do not exist yet.
+/// Like `fs::canonicalize`, but works for paths that do not exist yet.
 /// Canonicalizes the deepest existing ancestor, then appends missing parts.
 ///
-/// Example: "/tmp/real/missing/file.txt" where only /tmp/real exists
-/// becomes canonicalize("/tmp/real") + "missing/file.txt"
+/// Example: `/tmp/real/missing/file.txt` where only `/tmp/real` exists
+/// becomes `canonicalize("/tmp/real")` + `missing/file.txt`.
 fn canonicalize_lenient(path: &Path) -> PathBuf {
     for ancestor in path.ancestors() {
         // For relative paths, the final ancestor is "", which means cwd.
@@ -194,8 +205,18 @@ fn canonicalize_lenient(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// True when the user wrote a trailing separator, for example "dest/".
+/// True when the user wrote a trailing separator, for example `dest/`.
 /// That means directory intent even when the path is missing.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use yoink::operations::has_explicit_dir_intent;
+///
+/// assert!(has_explicit_dir_intent(Path::new("dest/")));
+/// assert!(!has_explicit_dir_intent(Path::new("dest")));
+/// ```
 pub fn has_explicit_dir_intent(path: &Path) -> bool {
     // Separators are ASCII in every OsStr encoding, so the last byte is
     // enough; no lossy String of the whole path needed.
@@ -207,6 +228,8 @@ pub fn has_explicit_dir_intent(path: &Path) -> bool {
     }
 }
 
+/// The directory that must exist for `dest` to be created; `.` for bare
+/// filenames.
 fn resolve_dest_parent(dest: &Path) -> Result<PathBuf, YoinkError> {
     match dest.parent() {
         Some(p) if p.as_os_str().is_empty() => Ok(PathBuf::from(".")),
