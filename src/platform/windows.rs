@@ -17,11 +17,11 @@ impl WindowsProbe {
 }
 
 impl FsProbe for WindowsProbe {
-    fn detect(&self, _path: &Path) -> Result<FsInfo, YoinkError> {
-        todo!("Windows detect")
+    fn fs_info(&self, _path: &Path) -> Result<FsInfo, YoinkError> {
+        todo!("Windows fs_info")
     }
 
-    fn cow_attempt(&self, _src: &Path, _dest: &Path) -> CowResult {
-        todo!("Windows cow_attempt")
+    fn try_cow_clone(&self, _src: &Path, _dest: &Path) -> CowResult {
+        todo!("Windows try_cow_clone")
     }
 }
