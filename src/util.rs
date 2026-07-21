@@ -9,7 +9,16 @@ pub fn parent_or_cwd(path: &Path) -> &Path {
     }
 }
 
-pub fn fmt_size(bytes: u64) -> String {
+/// "N bytes", or a human-readable unit like "1.5 MB" when `human` (-H) is set.
+pub fn format_size(bytes: u64, human: bool) -> String {
+    if human {
+        human_size(bytes)
+    } else {
+        format!("{} bytes", bytes)
+    }
+}
+
+fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
 
     if bytes < 1024 {
