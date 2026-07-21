@@ -1,13 +1,14 @@
-use super::progress::{byte_progress_bar, SmoothProgress};
-use super::validate_file_op;
+use super::progress::{SmoothProgress, byte_progress_bar};
+use super::{OverwritePlan, plan_file_op, remove_dest};
 use crate::error::CowResult;
 use crate::options::{CopyOptions, SymlinkMode};
 use crate::platform;
+use crate::util::parent_or_cwd;
 use crate::{FsProbe, YoinkError};
 use filetime::{FileTime, set_file_handle_times};
 use indicatif::ProgressBar;
 use nix::sys::statvfs::statvfs;
-use nix::unistd::{Uid, Gid, fchown};
+use nix::unistd::{Gid, Uid, fchown};
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, symlink as unix_symlink};
@@ -20,100 +21,151 @@ const BUFFER_SIZE: usize = 256 * 1024;
 // Keep 1 GB free so a copy does not fill the target volume completely.
 const DISK_SPACE_SAFETY: u64 = 1024 * 1024 * 1024; // 1GB
 
-struct DirEntry {
+/// Result of a copy operation.
+pub struct CopyOutcome {
+    /// Bytes copied. None when the whole tree was CoW-cloned in one syscall
+    /// and the size was deliberately not computed.
+    pub bytes: Option<u64>,
+    /// Entries not copied: special files, or entries filtered by -x.
+    /// A move must not delete its source while this is non-zero.
+    pub skipped: usize,
+}
+
+struct WalkedEntry {
     path: PathBuf,
-    rel_path: PathBuf,
     is_dir: bool,
     is_symlink: bool,
+    is_fifo: bool,
     permissions: Option<Permissions>,
 }
 
-/// Perform a link-mode operation when the flags request one.
-/// `known_symlink` avoids an extra stat during directory walks.
-fn handle_link_modes(
-    src: &Path,
-    dest: &Path,
-    opts: &CopyOptions,
-    known_symlink: Option<bool>,
-) -> Option<Result<u64, YoinkError>> {
-    // With NoFollow, copy the symlink itself.
-    let is_symlink = known_symlink.unwrap_or_else(|| {
-        src.symlink_metadata().map(|m| m.is_symlink()).unwrap_or(false)
-    });
-    if is_symlink && opts.symlink_mode == SymlinkMode::NoFollow {
-        let result = fs::read_link(src).and_then(|target| {
-            unix_symlink(&target, dest)?;
-            Ok(0)
-        });
-        return Some(result.map_err(YoinkError::Io));
-    }
-
-    // -s creates a symlink to the absolute source path.
-    if opts.create_symlinks {
-        let result = fs::canonicalize(src).and_then(|abs| {
-            unix_symlink(&abs, dest)?;
-            Ok(0)
-        });
-        return Some(result.map_err(YoinkError::Io));
-    }
-
-    // -l hard-links files. Directories fall through so recursive copies
-    // can link their children.
-    if opts.create_hardlinks && !src.is_dir() {
-        let result = fs::hard_link(src, dest).map(|_| 0);
-        return Some(result.map_err(YoinkError::Io));
-    }
-
-    None
-}
-
-pub fn copy_file(
+pub fn copy_path(
     src: &Path,
     dest: &Path,
     probe: &dyn FsProbe,
     opts: &CopyOptions,
-) -> Result<u64, YoinkError> {
-    copy_file_with_pb(src, dest, probe, None, opts)
+) -> Result<CopyOutcome, YoinkError> {
+    let (dest, plan) = plan_file_op(src, dest, opts)?;
+    copy_with_plan(src, &dest, plan, probe, opts)
 }
 
-fn copy_file_with_pb(
+/// Copy with an already-validated destination. Move's cross-device fallback
+/// enters here so validation (and any -i prompt) runs exactly once.
+pub(crate) fn copy_with_plan(
     src: &Path,
     dest: &Path,
+    plan: OverwritePlan,
     probe: &dyn FsProbe,
-    pb: Option<&ProgressBar>,
     opts: &CopyOptions,
-) -> Result<u64, YoinkError> {
-    let (dest, parent) = validate_file_op(src, dest, opts)?;
-
+) -> Result<CopyOutcome, YoinkError> {
     // -v verbose: print source -> dest
     if opts.verbose {
         eprintln!("{} -> {}", src.display(), dest.display());
     }
 
     // Symlink/hardlink modes
-    if let Some(result) = handle_link_modes(src, &dest, opts, None) {
-        return result;
+    if let Some(result) = link_instead_of_copy(src, dest, opts, None, None, plan) {
+        return result.map(|bytes| CopyOutcome {
+            bytes: Some(bytes),
+            skipped: 0,
+        });
     }
 
     // Directories use the recursive copy path.
     if src.is_dir() {
-        return copy_dir(src, &dest, probe, opts);
+        return copy_dir(src, dest, plan, probe, opts);
     }
 
-    // Refuse special files. Opening a FIFO or device can block or fail.
-    // If a followed symlink reaches this point, check the target type.
-    let mut src_ft = src.symlink_metadata()?.file_type();
-    if src_ft.is_symlink() {
-        src_ft = src.metadata()?.file_type();
-    }
-    if !src_ft.is_file() {
-        return Err(YoinkError::NotAFile {
-            path: src.to_path_buf(),
-        });
+    copy_regular_file(src, dest, plan, probe, None, true, opts).map(|bytes| CopyOutcome {
+        bytes: Some(bytes),
+        skipped: 0,
+    })
+}
+
+/// Perform a link-mode operation when the flags request one.
+/// `known_symlink`/`known_dir` avoid extra stats during directory walks.
+/// An existing destination (plan RemoveFirst) is removed only after the
+/// link source has been read, so a failure cannot cost the old destination.
+fn link_instead_of_copy(
+    src: &Path,
+    dest: &Path,
+    opts: &CopyOptions,
+    known_symlink: Option<bool>,
+    known_dir: Option<bool>,
+    plan: OverwritePlan,
+) -> Option<Result<u64, YoinkError>> {
+    // With NoFollow, copy the symlink itself.
+    let is_symlink = known_symlink.unwrap_or_else(|| {
+        src.symlink_metadata()
+            .map(|m| m.is_symlink())
+            .unwrap_or(false)
+    });
+    if is_symlink && opts.symlink_mode == SymlinkMode::NoFollow {
+        let result = (|| -> Result<u64, YoinkError> {
+            let target = fs::read_link(src)?;
+            if plan == OverwritePlan::RemoveFirst {
+                remove_dest(dest)?;
+            }
+            unix_symlink(&target, dest)?;
+            Ok(0)
+        })();
+        return Some(result);
     }
 
-    // Source is readable?
-    let mut src_file = match File::open(src) {
+    // -s creates a symlink to the absolute source path.
+    if opts.create_symlinks {
+        let result = (|| -> Result<u64, YoinkError> {
+            let abs = fs::canonicalize(src)?;
+            if plan == OverwritePlan::RemoveFirst {
+                remove_dest(dest)?;
+            }
+            unix_symlink(&abs, dest)?;
+            Ok(0)
+        })();
+        return Some(result);
+    }
+
+    // -l hard-links files. Directories fall through so recursive copies
+    // can link their children.
+    let is_dir = known_dir.unwrap_or_else(|| src.is_dir());
+    if opts.create_hardlinks && !is_dir {
+        let result = (|| -> Result<u64, YoinkError> {
+            if plan == OverwritePlan::RemoveFirst {
+                remove_dest(dest)?;
+            }
+            fs::hard_link(src, dest)?;
+            Ok(0)
+        })();
+        return Some(result);
+    }
+
+    None
+}
+
+/// Copy one regular file.
+///
+/// `pb` is Some only when called from copy_dir, which already walked the
+/// tree, checked disk space once, and guarantees a fresh dest path; child
+/// copies therefore skip validation and the space check (`check_space`).
+fn copy_regular_file(
+    src: &Path,
+    dest: &Path,
+    plan: OverwritePlan,
+    probe: &dyn FsProbe,
+    pb: Option<&ProgressBar>,
+    check_space: bool,
+    opts: &CopyOptions,
+) -> Result<u64, YoinkError> {
+    // O_NONBLOCK so a FIFO cannot block the open; a regular file's reads are
+    // unaffected by it.
+    let mut open_opts = File::options();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let mut src_file = match open_opts.open(src) {
         Ok(file) => file,
         Err(e) => {
             if e.kind() == io::ErrorKind::PermissionDenied {
@@ -126,54 +178,74 @@ fn copy_file_with_pb(
         }
     };
 
+    // fstat the open handle: unlike a path stat before the open, this cannot
+    // race with a path swap. Refuse special files here.
     let src_meta = src_file.metadata()?;
+    if !src_meta.is_file() {
+        return Err(YoinkError::NotAFile {
+            path: src.to_path_buf(),
+        });
+    }
     let src_size = src_meta.len();
 
+    // The source is open and verified; only now is it safe to clear an
+    // existing destination.
+    if plan == OverwritePlan::RemoveFirst {
+        remove_dest(dest)?;
+    }
+
     // CoW clone (skip when -X because clonefile copies xattrs too)
-    if !opts.skip_xattrs {
-        if let CowResult::Cloned = probe.cow_attempt(src, &dest) {
-            // If metadata or sync fails after clonefile succeeds, remove
-            // the clone before returning the error.
-            let post_clone = (|| -> Result<(), YoinkError> {
+    if !opts.skip_xattrs
+        && let CowResult::Cloned = probe.try_cow_clone(src, dest)
+    {
+        // If metadata or sync fails after clonefile succeeds, remove
+        // the clone before returning the error.
+        let post_clone = (|| -> Result<(), YoinkError> {
+            if opts.preserve || opts.sync {
+                let dest_file = File::open(dest)?;
                 if opts.preserve {
-                    preserve_metadata_path(&dest, &src_meta)?;
+                    preserve_owner(&dest_file, &src_meta);
+                    preserve_times(&dest_file, &src_meta)?;
                 }
                 if opts.sync {
-                    File::open(&dest)?.sync_all()?;
+                    dest_file.sync_all()?;
                 }
-                Ok(())
-            })();
-            if let Err(e) = post_clone {
-                let _ = fs::remove_file(&dest);
-                return Err(e);
             }
-            if let Some(bar) = pb {
-                bar.inc(src_size);
-            }
-            return Ok(src_size);
+            Ok(())
+        })();
+        if let Err(e) = post_clone {
+            let _ = fs::remove_file(dest);
+            return Err(e);
+        }
+        if let Some(bar) = pb {
+            bar.inc(src_size);
+        }
+        return Ok(src_size);
+    }
+
+    // Directory copies check space once for the whole tree instead.
+    if check_space {
+        // Keep the 1 GB safety margin from underflowing on nearly full volumes.
+        let available_space = available_space(parent_or_cwd(dest))?;
+        if available_space.saturating_sub(DISK_SPACE_SAFETY) < src_size {
+            return Err(YoinkError::NotEnoughSpace {
+                required: src_size,
+                available: available_space,
+            });
         }
     }
 
-    // Keep the 1 GB safety margin from underflowing on nearly full volumes.
-    let available_space = get_available_space(&parent)?;
-    if available_space.saturating_sub(DISK_SPACE_SAFETY) < src_size {
-        return Err(YoinkError::NotEnoughSpace {
-            required: src_size,
-            available: available_space,
-        });
-    }
-
-    let mut dest_file = match File::create_new(&dest) {
+    let mut dest_file = match File::create_new(dest) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             return Err(YoinkError::DestinationExists {
                 src: src.to_path_buf(),
-                dest: dest.clone(),
+                dest: dest.to_path_buf(),
             });
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             return Err(YoinkError::DestinationReadOnly {
-                destination: dest.clone(),
+                destination: dest.to_path_buf(),
             });
         }
         Err(e) => return Err(YoinkError::Io(e)),
@@ -222,7 +294,7 @@ fn copy_file_with_pb(
                 }
             })?
         } else {
-            match platform::kernel_copy(&mut src_file, &mut dest_file, &mut |delta| {
+            match platform::kernel_copy(&src_file, &dest_file, opts.preserve, &mut |delta| {
                 // SmoothProgress consumes real deltas; small files update
                 // the bar directly.
                 if let Some(ref sp) = smooth {
@@ -237,8 +309,12 @@ fn copy_file_with_pb(
                     }
                     bytes
                 }
-                Err(kernel_err) => {
-                    eprintln!("kernel_copy failed ({}), falling back to manual copy", kernel_err);
+                Err(e) if is_kernel_copy_unsupported(&e) => {
+                    let notice = || eprintln!("kernel copy unavailable ({}), using manual copy", e);
+                    match active_pb {
+                        Some(bar) => bar.suspend(notice),
+                        None => notice(),
+                    }
                     src_file.seek(io::SeekFrom::Start(0))?;
                     dest_file.seek(io::SeekFrom::Start(0))?;
                     dest_file.set_len(0)?;
@@ -257,6 +333,9 @@ fn copy_file_with_pb(
                         }
                     })?
                 }
+                // Real I/O errors (ENOSPC, EIO) propagate: the manual engine
+                // would only re-read the whole file to fail the same way.
+                Err(e) => return Err(YoinkError::Io(e)),
             }
         };
 
@@ -266,13 +345,14 @@ fn copy_file_with_pb(
             dest_file.sync_all()?;
         }
 
-        // Apply permissions through the open handle to avoid a path swap
-        // after create_new.
-        dest_file.set_permissions(src_meta.permissions())?;
-
-        // -p preserve: timestamps + owner
+        // chown before chmod: chown clears setuid/setgid, so the reverse
+        // order would strip those bits from a -P copy. Times go last.
         if opts.preserve {
-            preserve_metadata(&dest_file, &src_meta)?;
+            preserve_owner(&dest_file, &src_meta);
+        }
+        dest_file.set_permissions(src_meta.permissions())?;
+        if opts.preserve {
+            preserve_times(&dest_file, &src_meta)?;
         }
 
         Ok(total_copied)
@@ -289,10 +369,20 @@ fn copy_file_with_pb(
 
     // Clean up partial file on failure
     if result.is_err() {
-        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_file(dest);
     }
 
     result
+}
+
+/// Errors that mean the kernel mechanism is unavailable and the manual
+/// engine is worth trying.
+fn is_kernel_copy_unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported
+        || matches!(
+            e.raw_os_error(),
+            Some(v) if v == nix::libc::ENOTSUP || v == nix::libc::EINVAL
+        )
 }
 
 /// Read a chunk and retry if a signal interrupts the syscall.
@@ -323,7 +413,6 @@ fn manual_copy(
         copied += bytes_read as u64;
         report(bytes_read as u64);
     }
-    dest_file.flush()?;
     Ok(copied)
 }
 
@@ -360,7 +449,6 @@ fn sparse_copy(
     // Preserve a trailing hole. Use bytes actually read in case the source
     // size changed during copy.
     dest_file.set_len(offset)?;
-    dest_file.flush()?;
     Ok(copied)
 }
 
@@ -370,42 +458,67 @@ fn is_sparse(meta: &fs::Metadata) -> bool {
     block_bytes < meta.len()
 }
 
-/// Apply timestamps and ownership through the open destination handle.
-/// Path-based chown would follow a symlink if the path was swapped after creation.
-fn preserve_metadata(dest_file: &File, meta: &fs::Metadata) -> Result<(), YoinkError> {
-    // Timestamps
+/// chown through the open destination handle. A path-based chown could
+/// follow a symlink if the path was swapped after creation. Failure is a
+/// warning, not an error, matching cp -p: most non-root copies cannot
+/// preserve foreign ownership.
+fn preserve_owner(dest_file: &File, meta: &fs::Metadata) {
+    let uid = Uid::from_raw(meta.uid());
+    let gid = Gid::from_raw(meta.gid());
+    if let Err(e) = fchown(dest_file, Some(uid), Some(gid)) {
+        eprintln!("yoink: warning: cannot preserve ownership: {}", e);
+    }
+}
+
+fn preserve_times(dest_file: &File, meta: &fs::Metadata) -> Result<(), YoinkError> {
     let atime = FileTime::from_last_access_time(meta);
     let mtime = FileTime::from_last_modification_time(meta);
     set_file_handle_times(dest_file, Some(atime), Some(mtime))?;
-
-    // Preserve owner when permissions allow it.
-    let uid = Uid::from_raw(meta.uid());
-    let gid = Gid::from_raw(meta.gid());
-    let _ = fchown(dest_file, Some(uid), Some(gid));
-
     Ok(())
 }
 
-/// Variant for CoW clones and directories where only a path is available.
-fn preserve_metadata_path(dest: &Path, meta: &fs::Metadata) -> Result<(), YoinkError> {
-    preserve_metadata(&File::open(dest)?, meta)
-}
-
-fn get_available_space(path: &Path) -> Result<u64, YoinkError> {
+fn available_space(path: &Path) -> Result<u64, YoinkError> {
     match statvfs(path) {
         // Saturate instead of wrapping on very large volumes.
-        Ok(stat) => Ok((stat.blocks_available() as u64)
-            .saturating_mul(stat.fragment_size() as u64)),
-        Err(e) => Err(YoinkError::Io(io::Error::other(e.to_string()))),
+        Ok(stat) => Ok((stat.blocks_available() as u64).saturating_mul(stat.fragment_size())),
+        Err(e) => Err(YoinkError::Io(io::Error::from_raw_os_error(e as i32))),
     }
 }
 
 fn copy_dir(
     src: &Path,
     dest: &Path,
+    plan: OverwritePlan,
     probe: &dyn FsProbe,
     opts: &CopyOptions,
-) -> Result<u64, YoinkError> {
+) -> Result<CopyOutcome, YoinkError> {
+    // Replacing an existing directory: copy to a temp sibling first, then
+    // swap. Removing the old tree up front would lose it whenever any file
+    // later fails to read (an unreadable child, disk full, ...).
+    if plan == OverwritePlan::RemoveFirst {
+        return replace_dir(src, dest, probe, opts);
+    }
+
+    // Whole-tree CoW clone: one syscall replaces the walk and every
+    // per-file copy. Only when a faithful clone is exactly what was asked
+    // for: no per-entry filtering (-x), no link rewriting (-s/-l/-L), no
+    // per-file listing (-v), and no ownership preservation (-P), which a
+    // clone does not do.
+    let clone_eligible = !opts.skip_xattrs
+        && !opts.verbose
+        && !opts.preserve
+        && !opts.sync
+        && !opts.create_symlinks
+        && !opts.create_hardlinks
+        && !opts.no_cross_mount
+        && opts.symlink_mode != SymlinkMode::FollowAll;
+    if clone_eligible && let CowResult::Cloned = probe.try_cow_clone(src, dest) {
+        return Ok(CopyOutcome {
+            bytes: None,
+            skipped: 0,
+        });
+    }
+
     // Source device for -x.
     let src_dev = if opts.no_cross_mount {
         Some(fs::metadata(src)?.dev())
@@ -415,53 +528,79 @@ fn copy_dir(
 
     let follow_links = opts.symlink_mode == SymlinkMode::FollowAll;
 
+    let mut entries: Vec<WalkedEntry> = Vec::new();
     let mut total_bytes: u64 = 0;
-    let entries: Vec<DirEntry> = WalkDir::new(src)
-        .follow_links(follow_links)
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|e| {
-            // With -x, skip entries we cannot prove are on the source device.
-            if let Some(dev) = src_dev {
-                let same_dev = e.metadata().map(|m| m.dev() == dev).unwrap_or(false);
-                if !same_dev {
-                    return false;
-                }
-            }
-            // Skip special files inside directories. With follow_links,
-            // file_type is the target type.
-            let ft = e.file_type();
-            if !ft.is_dir() && !ft.is_file() && !(e.path_is_symlink() && !follow_links) {
-                return false;
-            }
-            true
-        })
-        .map(|e| {
-            let rel_path = e.path().strip_prefix(src).unwrap_or(e.path()).to_path_buf();
-            let is_dir = e.file_type().is_dir();
-            // With follow_links, walkdir reports target metadata. Only keep
-            // symlink entries when copying links.
-            let is_symlink = e.path_is_symlink() && !follow_links && e.depth() > 0;
-            // Store metadata before into_path consumes the entry.
-            let permissions = if is_dir {
-                e.metadata().ok().map(|m| m.permissions())
-            } else if is_symlink {
-                None
-            } else {
-                let meta = e.metadata().ok();
+    let mut skipped: usize = 0;
+
+    for entry in WalkDir::new(src).follow_links(follow_links) {
+        let e = entry?;
+        let ft = e.file_type();
+        // With follow_links, walkdir reports target metadata. Only keep
+        // symlink entries when copying links.
+        let is_symlink = e.path_is_symlink() && !follow_links && e.depth() > 0;
+        let is_dir = ft.is_dir();
+        // One stat per entry, shared by the -x check, sizing, and perms.
+        let meta = e.metadata().ok();
+
+        // With -x, skip entries we cannot prove are on the source device.
+        if let Some(dev) = src_dev
+            && !meta.as_ref().map(|m| m.dev() == dev).unwrap_or(false)
+        {
+            eprintln!(
+                "yoink: skipping '{}': different filesystem (-x)",
+                e.path().display()
+            );
+            skipped += 1;
+            continue;
+        }
+
+        // FIFOs are recreated like cp -R does. Other special files
+        // (devices, sockets) are not copied; the count matters because a
+        // move must not delete a source that still holds them.
+        let is_fifo = {
+            use std::os::unix::fs::FileTypeExt;
+            !is_symlink && ft.is_fifo()
+        };
+        if !is_dir && !is_symlink && !is_fifo && !ft.is_file() {
+            eprintln!(
+                "yoink: skipping '{}': not a regular file",
+                e.path().display()
+            );
+            skipped += 1;
+            continue;
+        }
+
+        let permissions = if is_symlink {
+            None
+        } else {
+            if ft.is_file() {
                 total_bytes += meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                meta.map(|m| m.permissions())
-            };
-            DirEntry {
-                path: e.into_path(),
-                rel_path,
-                is_dir,
-                is_symlink,
-                permissions,
             }
-        })
-        .collect();
+            meta.map(|m| m.permissions())
+        };
+        entries.push(WalkedEntry {
+            path: e.into_path(),
+            is_dir,
+            is_symlink,
+            is_fifo,
+            permissions,
+        });
+    }
+
+    // Same-device copies typically CoW-clone per file and need no free
+    // space; check once for the whole tree, and only when leaving the
+    // source device.
+    if let Ok(dest_info) = probe.fs_info(parent_or_cwd(dest))
+        && fs::metadata(src)?.dev() != dest_info.dev_id
+    {
+        let available = available_space(parent_or_cwd(dest))?;
+        if available.saturating_sub(DISK_SPACE_SAFETY) < total_bytes {
+            return Err(YoinkError::NotEnoughSpace {
+                required: total_bytes,
+                available,
+            });
+        }
+    }
 
     fs::create_dir(dest)?;
 
@@ -491,37 +630,66 @@ fn copy_dir(
         // Apply directory metadata after children are copied. Setting
         // read-only perms early can block child creation, and child writes
         // update parent mtimes.
-        let mut pending_dirs: Vec<&DirEntry> = Vec::new();
+        let mut pending_dirs: Vec<&WalkedEntry> = Vec::new();
 
         for entry in &entries {
-            let target = dest.join(&entry.rel_path);
+            let rel = entry.path.strip_prefix(src).unwrap_or(&entry.path);
+            let target = dest.join(rel);
 
-            if opts.verbose && !entry.rel_path.as_os_str().is_empty() {
-                eprintln!("{} -> {}", entry.path.display(), target.display());
+            if opts.verbose && !rel.as_os_str().is_empty() {
+                // suspend keeps the listing from garbling the bar.
+                pb.suspend(|| eprintln!("{} -> {}", entry.path.display(), target.display()));
             }
 
-            if let Some(result) =
-                handle_link_modes(&entry.path, &target, &child_opts, Some(entry.is_symlink))
-            {
-                result?;
-            } else if entry.is_dir {
+            if entry.is_dir {
+                // Always a real directory, even with -s/-l: linking a
+                // directory would route the children created next straight
+                // back into the source tree.
                 fs::create_dir_all(&target)?;
                 pending_dirs.push(entry);
+            } else if entry.is_fifo {
+                recreate_fifo(&target, entry.permissions.as_ref())?;
+            } else if let Some(result) = link_instead_of_copy(
+                &entry.path,
+                &target,
+                &child_opts,
+                Some(entry.is_symlink),
+                Some(false),
+                OverwritePlan::Fresh,
+            ) {
+                result?;
             } else {
-                copied += copy_file_with_pb(&entry.path, &target, probe, Some(&pb), &child_opts)?;
+                // Children skip validation and the space check: the tree
+                // was validated once and the dest tree is fresh.
+                copied += copy_regular_file(
+                    &entry.path,
+                    &target,
+                    OverwritePlan::Fresh,
+                    probe,
+                    Some(&pb),
+                    false,
+                    &child_opts,
+                )?;
             }
         }
 
         // Apply child directory metadata before parent metadata.
         for entry in pending_dirs.iter().rev() {
-            let target = dest.join(&entry.rel_path);
-            // Permissions were captured during the walk.
-            if let Some(perms) = &entry.permissions {
-                fs::set_permissions(&target, perms.clone())?;
-            }
+            let rel = entry.path.strip_prefix(src).unwrap_or(&entry.path);
+            let target = dest.join(rel);
             if opts.preserve {
                 let dir_meta = fs::metadata(&entry.path)?;
-                preserve_metadata_path(&target, &dir_meta)?;
+                let dir_file = File::open(&target)?;
+                // Same order as files: chown before chmod (chown clears
+                // setgid), times last.
+                preserve_owner(&dir_file, &dir_meta);
+                if let Some(perms) = &entry.permissions {
+                    dir_file.set_permissions(perms.clone())?;
+                }
+                preserve_times(&dir_file, &dir_meta)?;
+            } else if let Some(perms) = &entry.permissions {
+                // Permissions were captured during the walk.
+                fs::set_permissions(&target, perms.clone())?;
             }
         }
 
@@ -529,5 +697,66 @@ fn copy_dir(
     })();
 
     pb.finish_and_clear();
-    result
+    result.map(|bytes| CopyOutcome {
+        bytes: Some(bytes),
+        skipped,
+    })
+}
+
+/// Replace an existing directory dest without a window where the old data
+/// is gone but the new copy is unproven: copy src to a temp sibling, move
+/// the old dest aside, swap the new tree in, then drop the old one. Any
+/// failure restores the original dest.
+fn replace_dir(
+    src: &Path,
+    dest: &Path,
+    probe: &dyn FsProbe,
+    opts: &CopyOptions,
+) -> Result<CopyOutcome, YoinkError> {
+    let tmp = tmp_sibling(dest, "new");
+    // A stale temp from a crashed run would make create_dir fail.
+    let _ = fs::remove_dir_all(&tmp);
+    let outcome = match copy_dir(src, &tmp, OverwritePlan::Fresh, probe, opts) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    };
+
+    let aside = tmp_sibling(dest, "old");
+    if let Err(e) = fs::rename(dest, &aside) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e.into());
+    }
+    match fs::rename(&tmp, dest) {
+        Ok(()) => {
+            // remove_dest, not remove_dir_all: the old dest may be a symlink.
+            let _ = remove_dest(&aside);
+            Ok(outcome)
+        }
+        Err(e) => {
+            // Put the old tree back; the failed copy is discarded.
+            let _ = fs::rename(&aside, dest);
+            let _ = fs::remove_dir_all(&tmp);
+            Err(e.into())
+        }
+    }
+}
+
+/// Unique sibling path in dest's parent so renames stay on one device.
+fn tmp_sibling(dest: &Path, tag: &str) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".yoink-{}-{}", tag, std::process::id()));
+    dest.with_file_name(name)
+}
+
+/// Recreate a FIFO at target with the source's permission bits.
+fn recreate_fifo(target: &Path, perms: Option<&Permissions>) -> Result<(), YoinkError> {
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::PermissionsExt;
+    let bits = perms.map(|p| p.mode() & 0o7777).unwrap_or(0o644);
+    let mode = Mode::from_bits_truncate(bits as nix::libc::mode_t);
+    nix::unistd::mkfifo(target, mode)
+        .map_err(|e| YoinkError::Io(io::Error::from_raw_os_error(e as i32)))
 }
