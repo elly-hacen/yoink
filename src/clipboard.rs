@@ -1,9 +1,10 @@
-use crate::util::die;
 use crate::YoinkError;
 use dirs::cache_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str, to_string};
+use std::collections::HashSet;
 use std::io::Write;
+use std::path::Path;
 use std::time::SystemTime;
 use std::{fs, path::PathBuf};
 
@@ -11,6 +12,15 @@ use std::{fs, path::PathBuf};
 pub enum Operation {
     Copy,
     Cut,
+}
+
+impl Operation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Operation::Copy => "copy",
+            Operation::Cut => "cut",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -29,26 +39,26 @@ impl Clipboard {
         }
     }
 
-    pub fn operation(&self) -> &Operation {
-        &self.operation
+    pub fn operation(&self) -> Operation {
+        self.operation
     }
 
     pub fn entries(&self) -> &[PathBuf] {
         &self.entries
     }
 
-    pub fn get(&self, index: usize) -> Option<&PathBuf> {
-        self.entries.get(index)
+    pub fn get(&self, index: usize) -> Option<&Path> {
+        self.entries.get(index).map(PathBuf::as_path)
     }
 }
 
 /// Return the clipboard path and create its private cache directory if needed.
-fn ensure_clipboard_dir() -> Result<PathBuf, YoinkError> {
+fn writable_clipboard_path() -> Result<PathBuf, YoinkError> {
     let clipboard_file_path = clipboard_path()?;
     let parent = clipboard_file_path
         .parent()
         .ok_or_else(|| YoinkError::InvalidPath {
-            path: clipboard_file_path.to_string_lossy().to_string(),
+            path: clipboard_file_path.clone(),
         })?;
     // The clipboard stores local paths, so keep the cache dir owner-only.
     // recursive() keeps this harmless when the directory already exists.
@@ -80,14 +90,24 @@ fn owner_only_open_opts() -> fs::OpenOptions {
 /// lose the other's update.
 /// The lock releases when the returned File is dropped.
 fn lock_clipboard() -> Result<fs::File, YoinkError> {
-    let lock_path = ensure_clipboard_dir()?.with_extension("lock");
+    let lock_path = writable_clipboard_path()?.with_extension("lock");
     let lock_file = owner_only_open_opts().create(true).open(&lock_path)?;
-    lock_file.lock()?;
+    // Tell the user why nothing is happening instead of hanging silently;
+    // a paste can hold this lock for the length of a large copy.
+    if let Err(e) = lock_file.try_lock() {
+        match e {
+            fs::TryLockError::WouldBlock => {
+                eprintln!("waiting for clipboard lock (another yoink is running)...");
+                lock_file.lock()?;
+            }
+            fs::TryLockError::Error(err) => return Err(err.into()),
+        }
+    }
     Ok(lock_file)
 }
 
 pub fn save(clipboard: &Clipboard) -> Result<(), YoinkError> {
-    let clipboard_file_path = ensure_clipboard_dir()?;
+    let clipboard_file_path = writable_clipboard_path()?;
 
     let json = to_string(clipboard)?;
     let tmp_path = clipboard_file_path.with_extension("json.tmp");
@@ -133,7 +153,9 @@ pub fn clipboard_path() -> Result<PathBuf, YoinkError> {
     }
 }
 
-pub fn clear() -> Result<(), YoinkError> {
+/// Remove the clipboard file WITHOUT taking the lock. Only for callers that
+/// already hold it (paste, clear); everyone else wants `clear`.
+fn clear_unlocked() -> Result<(), YoinkError> {
     let clipboard_file_path = clipboard_path()?;
     match fs::remove_file(clipboard_file_path) {
         Ok(()) => Ok(()),
@@ -142,156 +164,156 @@ pub fn clear() -> Result<(), YoinkError> {
     }
 }
 
-/// Clear with the clipboard lock held. The CLI uses this directly.
-/// paste already holds the lock, so it calls clear instead.
-pub fn clear_locked() -> Result<(), YoinkError> {
+/// Clear the clipboard, locking so another process cannot restore old state
+/// with a concurrent save.
+pub fn clear() -> Result<(), YoinkError> {
     let _lock = lock_clipboard()?;
-    clear()
+    clear_unlocked()
 }
 
-pub fn stage(sources: Vec<PathBuf>, operation: Operation) {
+pub fn stage(sources: Vec<PathBuf>, operation: Operation) -> Result<(), YoinkError> {
     // Store absolute paths because paste may run from a different directory.
-    let sources: Vec<PathBuf> = sources
-        .into_iter()
-        .map(|p| std::path::absolute(&p).unwrap_or(p))
-        .collect();
+    // Validate now: a typo should fail at stage time, not at paste time in
+    // some other directory.
+    let mut absolute = Vec::with_capacity(sources.len());
+    for path in sources {
+        if path.symlink_metadata().is_err() {
+            return Err(YoinkError::NotFound { path });
+        }
+        let abs = std::path::absolute(&path)
+            .map_err(|_| YoinkError::InvalidPath { path: path.clone() })?;
+        absolute.push(abs);
+    }
 
     // Keep load, merge, and save under one lock.
-    let _lock = match lock_clipboard() {
-        Ok(lock) => lock,
-        Err(e) => die(format!("locking clipboard: {}", e)),
-    };
+    let _lock = lock_clipboard()?;
     let mut entries = match load() {
         Ok(existing) => {
             // Do not mix copy and cut entries. A copied file should not
             // become a move because a later command used yx.
-            if !existing.entries().is_empty() && *existing.operation() != operation {
-                let staged_label = match existing.operation() {
-                    Operation::Copy => "copy",
-                    Operation::Cut => "cut",
-                };
-                die(format!(
-                    "clipboard already staged for {}; paste it or run 'yoink clear' first",
-                    staged_label
-                ));
+            if !existing.entries().is_empty() && existing.operation() != operation {
+                return Err(YoinkError::ClipboardOperationMismatch {
+                    staged: existing.operation().label(),
+                });
             }
             existing.entries().to_vec()
         }
         Err(YoinkError::ClipboardEmpty) => vec![],
-        Err(e) => die(format!("loading clipboard: {}", e)),
+        Err(e) => return Err(e),
     };
-    entries.extend(sources);
-    let cb = Clipboard::new(operation, entries);
-    let label = match cb.operation() {
-        Operation::Copy => "copy",
-        Operation::Cut => "cut",
-    };
-    match save(&cb) {
-        Ok(()) => println!("Staged for {}", label),
-        Err(e) => die(e),
-    }
+    entries.extend(absolute);
+    save(&Clipboard::new(operation, entries))
 }
 
-pub fn list() {
-    match load() {
-        Ok(cb) => {
-            println!("Operation: {:?}", cb.operation());
-            println!("{:<6} {}", "Index", "Path");
-            for (index, entry) in cb.entries().iter().enumerate() {
-                println!("  {:<4} {}", index, entry.display());
-            }
-        }
-        Err(e) => die(e),
+pub fn list() -> Result<(), YoinkError> {
+    let cb = load()?;
+    match human_age(cb.timestamp) {
+        Some(age) => println!("Operation: {:?} (staged {})", cb.operation(), age),
+        None => println!("Operation: {:?}", cb.operation()),
     }
+    println!("{:<6} Path", "Index");
+    for (index, entry) in cb.entries().iter().enumerate() {
+        println!("  {:<4} {}", index, entry.display());
+    }
+    Ok(())
 }
 
+fn human_age(ts: SystemTime) -> Option<String> {
+    let secs = ts.elapsed().ok()?.as_secs();
+    Some(match secs {
+        0..60 => format!("{}s ago", secs),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86400),
+    })
+}
+
+/// Paste selected entries into the current directory. Returns true when
+/// every selected entry pasted; per-entry problems are reported to stderr
+/// and reflected in the flag so the caller sets the exit code.
 pub fn paste(
     indexes: Vec<usize>,
-    do_copy: &dyn Fn(&PathBuf, &PathBuf) -> bool,
-    do_move: &dyn Fn(&PathBuf, &PathBuf) -> bool,
-) {
+    copy_entry: &dyn Fn(&Path, &Path) -> bool,
+    move_entry: &dyn Fn(&Path, &Path) -> bool,
+) -> Result<bool, YoinkError> {
     // Keep load, paste, and clipboard update under one lock.
-    let _lock = match lock_clipboard() {
-        Ok(lock) => lock,
-        Err(e) => die(format!("locking clipboard: {}", e)),
-    };
-    match load() {
-        Ok(cb) => {
-            let current_dir = match std::env::current_dir() {
-                Ok(dir) => dir,
-                Err(e) => die(e),
-            };
+    let _lock = lock_clipboard()?;
+    let cb = load()?;
+    let current_dir = std::env::current_dir()?;
 
-            let mut has_error = false;
+    let mut all_ok = true;
 
-            // Keep original indexes so cut paste removes only successful entries.
-            let selected: Vec<(usize, &PathBuf)> = if indexes.is_empty() {
-                cb.entries().iter().enumerate().collect()
-            } else {
-                let mut selected = Vec::new();
-                for &i in &indexes {
-                    match cb.get(i) {
-                        Some(entry) => selected.push((i, entry)),
-                        None => {
-                            eprintln!("Error: index {} is out of range", i);
-                            has_error = true;
-                        }
-                    }
+    // Keep original indexes so cut paste removes only successful entries.
+    let selected: Vec<(usize, &Path)> = if indexes.is_empty() {
+        cb.entries()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p.as_path()))
+            .collect()
+    } else {
+        let mut selected = Vec::new();
+        for &i in &indexes {
+            match cb.get(i) {
+                Some(entry) => selected.push((i, entry)),
+                None => {
+                    eprintln!("Error: index {} is out of range", i);
+                    all_ok = false;
                 }
-                selected
-            };
-
-            if selected.is_empty() {
-                die("no valid indexes provided");
-            }
-
-            let mut pasted: Vec<usize> = Vec::new();
-            for (index, entry) in &selected {
-                let file_name = match entry.file_name() {
-                    Some(name) => name,
-                    None => {
-                        eprintln!("Error: invalid path {}", entry.display());
-                        has_error = true;
-                        continue;
-                    }
-                };
-                let dest = current_dir.join(file_name);
-                let ok = match cb.operation() {
-                    Operation::Copy => do_copy(entry, &dest),
-                    Operation::Cut => do_move(entry, &dest),
-                };
-                if ok {
-                    pasted.push(*index);
-                } else {
-                    has_error = true;
-                }
-            }
-
-            // For cut, remove only entries that moved. Failed or skipped
-            // entries stay staged.
-            if matches!(cb.operation(), Operation::Cut) && !pasted.is_empty() {
-                let remaining: Vec<PathBuf> = cb
-                    .entries()
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !pasted.contains(i))
-                    .map(|(_, entry)| entry.clone())
-                    .collect();
-                let update = if remaining.is_empty() {
-                    clear()
-                } else {
-                    save(&Clipboard::new(Operation::Cut, remaining))
-                };
-                if let Err(e) = update {
-                    eprintln!("Error: updating clipboard: {}", e);
-                    has_error = true;
-                }
-            }
-
-            if has_error {
-                std::process::exit(1);
             }
         }
-        Err(e) => die(e),
+        selected
+    };
+
+    if selected.is_empty() {
+        if cb.entries().is_empty() {
+            return Err(YoinkError::ClipboardEmpty);
+        }
+        // All given indexes were invalid; errors are already printed.
+        return Ok(false);
     }
+
+    let mut pasted: HashSet<usize> = HashSet::new();
+    for (index, entry) in &selected {
+        let file_name = match entry.file_name() {
+            Some(name) => name,
+            None => {
+                eprintln!("Error: invalid path {}", entry.display());
+                all_ok = false;
+                continue;
+            }
+        };
+        let dest = current_dir.join(file_name);
+        let ok = match cb.operation() {
+            Operation::Copy => copy_entry(entry, &dest),
+            Operation::Cut => move_entry(entry, &dest),
+        };
+        if ok {
+            pasted.insert(*index);
+        } else {
+            all_ok = false;
+        }
+    }
+
+    // For cut, remove only entries that moved. Failed or skipped
+    // entries stay staged.
+    if cb.operation() == Operation::Cut && !pasted.is_empty() {
+        let remaining: Vec<PathBuf> = cb
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !pasted.contains(i))
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let update = if remaining.is_empty() {
+            clear_unlocked()
+        } else {
+            save(&Clipboard::new(Operation::Cut, remaining))
+        };
+        if let Err(e) = update {
+            eprintln!("Error: updating clipboard: {}", e);
+            all_ok = false;
+        }
+    }
+
+    Ok(all_ok)
 }
