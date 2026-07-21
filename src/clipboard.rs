@@ -1,3 +1,9 @@
+//! File-based clipboard for the stage/paste workflow.
+//!
+//! State is one JSON file under the user cache directory, written
+//! atomically (temp file + rename) and guarded by an advisory file lock so
+//! concurrent yoink processes cannot lose each other's updates.
+
 use crate::YoinkError;
 use dirs::cache_dir;
 use serde::{Deserialize, Serialize};
@@ -8,13 +14,17 @@ use std::path::Path;
 use std::time::SystemTime;
 use std::{fs, path::PathBuf};
 
+/// What a paste does with the staged entries: copy them or move them.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
+    /// Paste copies the entries; they stay staged afterwards.
     Copy,
+    /// Paste moves the entries and unstages the ones that moved.
     Cut,
 }
 
 impl Operation {
+    /// Lowercase name for user-facing messages (`copy` / `cut`).
     pub fn label(self) -> &'static str {
         match self {
             Operation::Copy => "copy",
@@ -23,6 +33,7 @@ impl Operation {
     }
 }
 
+/// Staged entries plus the [`Operation`] a paste will perform on them.
 #[derive(Serialize, Deserialize)]
 pub struct Clipboard {
     operation: Operation,
@@ -31,6 +42,7 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
+    /// Clipboard staged now, timestamped with the current time.
     pub fn new(operation: Operation, entries: Vec<PathBuf>) -> Self {
         Self {
             operation,
@@ -39,14 +51,17 @@ impl Clipboard {
         }
     }
 
+    /// The operation a paste will perform.
     pub fn operation(&self) -> Operation {
         self.operation
     }
 
+    /// All staged paths, in staging order.
     pub fn entries(&self) -> &[PathBuf] {
         &self.entries
     }
 
+    /// The staged path at `index`, if it exists.
     pub fn get(&self, index: usize) -> Option<&Path> {
         self.entries.get(index).map(PathBuf::as_path)
     }
@@ -106,6 +121,11 @@ fn lock_clipboard() -> Result<fs::File, YoinkError> {
     Ok(lock_file)
 }
 
+/// Persist the clipboard atomically (temp file + rename).
+///
+/// # Errors
+///
+/// I/O failures writing the cache directory, and serialization failures.
 pub fn save(clipboard: &Clipboard) -> Result<(), YoinkError> {
     let clipboard_file_path = writable_clipboard_path()?;
 
@@ -123,12 +143,17 @@ pub fn save(clipboard: &Clipboard) -> Result<(), YoinkError> {
         .and_then(|_| tmp_file.sync_all())
         .and_then(|_| fs::rename(&tmp_path, &clipboard_file_path));
     if write_result.is_err() {
-        // Remove the partial temp file when the save fails.
         let _ = fs::remove_file(&tmp_path);
     }
     Ok(write_result?)
 }
 
+/// Load the persisted clipboard.
+///
+/// # Errors
+///
+/// [`YoinkError::ClipboardEmpty`] when no clipboard file exists, and
+/// [`YoinkError::ClipboardCorrupt`] when it cannot be parsed.
 pub fn load() -> Result<Clipboard, YoinkError> {
     let clipboard_file_path = clipboard_path()?;
     let contents = match fs::read_to_string(&clipboard_file_path) {
@@ -146,6 +171,11 @@ pub fn load() -> Result<Clipboard, YoinkError> {
     Ok(clipboard)
 }
 
+/// Location of the clipboard file inside the user cache directory.
+///
+/// # Errors
+///
+/// [`YoinkError::CacheDirNotFound`] when the platform reports no cache dir.
 pub fn clipboard_path() -> Result<PathBuf, YoinkError> {
     match cache_dir() {
         Some(path) => Ok(path.join("yoink").join("clipboard.json")),
@@ -171,6 +201,13 @@ pub fn clear() -> Result<(), YoinkError> {
     clear_unlocked()
 }
 
+/// Add `sources` to the clipboard for a later paste.
+///
+/// # Errors
+///
+/// [`YoinkError::NotFound`] for a path that does not exist, and
+/// [`YoinkError::ClipboardOperationMismatch`] when entries staged for the
+/// other operation are already present.
 pub fn stage(sources: Vec<PathBuf>, operation: Operation) -> Result<(), YoinkError> {
     // Store absolute paths because paste may run from a different directory.
     // Validate now: a typo should fail at stage time, not at paste time in
@@ -205,6 +242,12 @@ pub fn stage(sources: Vec<PathBuf>, operation: Operation) -> Result<(), YoinkErr
     save(&Clipboard::new(operation, entries))
 }
 
+/// Print the staged operation, age, and indexed entries to stdout.
+///
+/// # Errors
+///
+/// [`YoinkError::ClipboardEmpty`] when nothing is staged; the caller turns
+/// that into a friendly message rather than an error.
 pub fn list() -> Result<(), YoinkError> {
     let cb = load()?;
     match human_age(cb.timestamp) {
@@ -228,9 +271,17 @@ fn human_age(ts: SystemTime) -> Option<String> {
     })
 }
 
-/// Paste selected entries into the current directory. Returns true when
-/// every selected entry pasted; per-entry problems are reported to stderr
-/// and reflected in the flag so the caller sets the exit code.
+/// Paste selected entries into the current directory.
+///
+/// Returns `true` when every selected entry pasted; per-entry problems are
+/// reported to stderr and reflected in the flag so the caller sets the
+/// exit code.
+///
+/// # Errors
+///
+/// [`YoinkError::ClipboardEmpty`] when nothing is staged, plus lock and
+/// I/O failures. Per-entry copy or move failures are not errors; they
+/// surface through the returned flag.
 pub fn paste(
     indexes: Vec<usize>,
     copy_entry: &dyn Fn(&Path, &Path) -> bool,
