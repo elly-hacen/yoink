@@ -1,12 +1,23 @@
+//! Move: a rename fast path with a copy-and-delete fallback when the
+//! destination is on a different device.
+
 use super::copy_op::copy_with_plan;
 use super::{OverwritePlan, plan_file_op, remove_dest};
 use crate::options::CopyOptions;
 use crate::{FsProbe, YoinkError};
 use std::{fs, io, path::Path};
 
-/// Move src to dest. Returns the moved size in bytes, or None when the move
-/// was a directory rename (walking a renamed tree just to report a size
-/// would turn an O(1) operation into O(files)).
+/// Move `src` to `dest`.
+///
+/// Returns the moved size in bytes, or `None` when the move was a
+/// directory rename (walking a renamed tree just to report a size would
+/// turn an O(1) operation into O(files)).
+///
+/// # Errors
+///
+/// Planning failures (see [`plan_file_op`]), rename and copy I/O errors,
+/// and [`YoinkError::MoveIncomplete`] when a cross-device fallback could
+/// not copy every entry — the source is left in place in that case.
 pub fn move_path(
     src: &Path,
     dest: &Path,
