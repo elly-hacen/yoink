@@ -3,12 +3,12 @@ use crate::error::{CowError, CowResult, NotAttemptedReason, YoinkError};
 use crate::util::parent_or_cwd;
 use nix::libc::{ENOTSUP, EPERM};
 use nix::libc::{c_char, c_int};
-use nix::sys::statfs::statfs;
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::fs::metadata;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::{fs::File, io, os::unix::io::AsRawFd};
@@ -16,7 +16,7 @@ use std::{fs::File, io, os::unix::io::AsRawFd};
 // clonefile FFI
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
-    unsafe fn clonefile(src: *const c_char, dest: *const c_char, flags: u32) -> c_int;
+    unsafe fn clonefile(src: *const c_char, dest: *const c_char, flags: c_int) -> c_int;
 
     // fcopyfile API
     unsafe fn copyfile_state_alloc() -> *mut c_void;
@@ -33,6 +33,12 @@ pub struct MacOsProbe {
     fs_cache: RwLock<HashMap<PathBuf, FsInfo>>,
 }
 
+impl Default for MacOsProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MacOsProbe {
     pub fn new() -> Self {
         Self {
@@ -43,8 +49,7 @@ impl MacOsProbe {
 
     /// Call macOS clonefile() syscall. Returns Ok(()) on success, CowError on failure.
     fn try_clonefile(&self, src: &Path, dest: &Path) -> Result<(), CowError> {
-        let c_src =
-            CString::new(src.as_os_str().as_bytes()).map_err(|_| CowError::InvalidPath)?;
+        let c_src = CString::new(src.as_os_str().as_bytes()).map_err(|_| CowError::InvalidPath)?;
         let c_dest =
             CString::new(dest.as_os_str().as_bytes()).map_err(|_| CowError::InvalidPath)?;
 
@@ -69,34 +74,20 @@ fn ignore_poison<T>(result: Result<T, std::sync::PoisonError<T>>) -> T {
 }
 
 impl FsProbe for MacOsProbe {
-    fn detect(&self, path: &Path) -> Result<FsInfo, YoinkError> {
+    fn fs_info(&self, path: &Path) -> Result<FsInfo, YoinkError> {
         if let Some(info) = ignore_poison(self.fs_cache.read()).get(path) {
             return Ok(info.clone());
         }
 
-        let filesystem_info = statfs(path);
-
-        let meta = metadata(path)?;
-        let dev_id = meta.dev();
-
-        match filesystem_info {
-            Ok(statfs) => {
-                let info = FsInfo {
-                    fs_type: statfs.filesystem_type_name().to_string(),
-                    dev_id,
-                };
-                ignore_poison(self.fs_cache.write()).insert(path.to_path_buf(), info.clone());
-                Ok(info)
-            }
-
-            Err(_) => Err(YoinkError::FilesystemDetectionFailed {
-                path: path.to_path_buf(),
-            }),
-        }
+        let info = FsInfo {
+            dev_id: metadata(path)?.dev(),
+        };
+        ignore_poison(self.fs_cache.write()).insert(path.to_path_buf(), info.clone());
+        Ok(info)
     }
 
     /// Try clonefile and return a structured reason when the caller should fall back.
-    fn cow_attempt(&self, src: &Path, dest: &Path) -> CowResult {
+    fn try_cow_clone(&self, src: &Path, dest: &Path) -> CowResult {
         // Use the source file device, matching clonefile's symlink-following behavior.
         let src_dev = match metadata(src) {
             Ok(meta) => meta.dev(),
@@ -104,7 +95,7 @@ impl FsProbe for MacOsProbe {
         };
 
         // Destination does not exist yet, so probe its parent.
-        let dest_info = match self.detect(parent_or_cwd(dest)) {
+        let dest_info = match self.fs_info(parent_or_cwd(dest)) {
             Ok(fsinfo) => fsinfo,
             Err(_) => return CowResult::NotAttempted(NotAttemptedReason::UnsupportedFs),
         };
@@ -136,7 +127,12 @@ impl FsProbe for MacOsProbe {
     }
 }
 
-const COPYFILE_ALL: u32 = 0x0F; // DATA | STAT | XATTR | ACL
+// Deliberately no COPYFILE_STAT: it copies mode, flags (uchg!), and mtime,
+// which would make kernel copies preserve metadata that manual copies do not.
+// The caller applies mode and times itself so all engines behave the same.
+const COPYFILE_ACL: u32 = 1 << 0;
+const COPYFILE_XATTR: u32 = 1 << 2;
+const COPYFILE_DATA: u32 = 1 << 3;
 const COPYFILE_STATE_STATUS_CB: u32 = 6;
 const COPYFILE_STATE_STATUS_CTX: u32 = 7;
 const COPYFILE_STATE_COPIED: u32 = 8;
@@ -150,17 +146,19 @@ const COPYFILE_QUIT: c_int = 2;
 struct CopyfileStateGuard(*mut c_void);
 impl Drop for CopyfileStateGuard {
     fn drop(&mut self) {
-        unsafe { copyfile_state_free(self.0); }
+        unsafe {
+            copyfile_state_free(self.0);
+        }
     }
 }
 
 struct KernelCopyCtx<'a> {
     on_progress: &'a mut dyn FnMut(u64), // Called with byte deltas from fcopyfile.
-    last_reported: u64, // Last cumulative count returned by copyfile_state_get.
+    last_reported: u64,                  // Last cumulative count returned by copyfile_state_get.
 }
 
 /// fcopyfile progress callback. Converts kernel cumulative bytes into deltas.
-unsafe extern "C" fn fcopy_progress_db(
+unsafe extern "C" fn fcopy_progress_callback(
     what: c_int,
     stage: c_int,
     state: *mut c_void,
@@ -184,11 +182,16 @@ unsafe extern "C" fn fcopy_progress_db(
             {
                 return COPYFILE_CONTINUE;
             }
-            // Do not let arithmetic panic across the C callback boundary.
             let current = bytes_copied.max(0) as u64;
             let delta = current.saturating_sub(ctx.last_reported);
             if delta > 0 {
-                (ctx.on_progress)(delta);
+                // A panic must not unwind across the C boundary (that aborts
+                // the process). Abort the copy instead; fcopyfile reports
+                // ECANCELED which the caller surfaces as an error.
+                let report = catch_unwind(AssertUnwindSafe(|| (ctx.on_progress)(delta)));
+                if report.is_err() {
+                    return COPYFILE_QUIT;
+                }
                 ctx.last_reported = current;
             }
         }
@@ -196,7 +199,13 @@ unsafe extern "C" fn fcopy_progress_db(
     COPYFILE_CONTINUE
 }
 
-pub fn kernel_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) -> io::Result<u64> {
+pub fn kernel_copy(
+    src: &File,
+    dest: &File,
+    copy_acl: bool,
+    on_progress: &mut dyn FnMut(u64),
+) -> io::Result<u64> {
+    let flags = COPYFILE_DATA | COPYFILE_XATTR | if copy_acl { COPYFILE_ACL } else { 0 };
     unsafe {
         let raw_state = copyfile_state_alloc();
         if raw_state.is_null() {
@@ -212,7 +221,7 @@ pub fn kernel_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) ->
         if copyfile_state_set(
             state.0,
             COPYFILE_STATE_STATUS_CB,
-            fcopy_progress_db as *const c_void,
+            fcopy_progress_callback as *const c_void,
         ) != 0
         {
             return Err(io::Error::last_os_error());
@@ -227,7 +236,7 @@ pub fn kernel_copy(src: &File, dest: &File, on_progress: &mut dyn FnMut(u64)) ->
             return Err(io::Error::last_os_error());
         }
 
-        let result = fcopyfile(src.as_raw_fd(), dest.as_raw_fd(), state.0, COPYFILE_ALL);
+        let result = fcopyfile(src.as_raw_fd(), dest.as_raw_fd(), state.0, flags);
 
         if result != 0 {
             return Err(io::Error::last_os_error());
