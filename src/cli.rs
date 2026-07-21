@@ -3,7 +3,11 @@ use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(name = "yoink", about = "Smarter, faster cp & mv -- CoW cloning", args_conflicts_with_subcommands = true)]
+#[command(
+    name = "yoink",
+    about = "Smarter, faster cp & mv -- CoW cloning",
+    args_conflicts_with_subcommands = true
+)]
 pub struct Cli {
     /// Source file path(s)
     pub src: Vec<PathBuf>,
@@ -80,16 +84,37 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+fn overwrite_mode(force: bool, interactive: bool) -> OverwriteMode {
+    if interactive {
+        OverwriteMode::Interactive
+    } else if force {
+        OverwriteMode::Force
+    } else {
+        OverwriteMode::NoClobber
+    }
+}
+
+/// Options for the paste subcommand, which supports a subset of the flags.
+pub fn paste_options(
+    force: bool,
+    interactive: bool,
+    verbose: bool,
+    preserve: bool,
+    human: bool,
+) -> CopyOptions {
+    CopyOptions {
+        overwrite: overwrite_mode(force, interactive),
+        verbose,
+        preserve,
+        human,
+        ..CopyOptions::default()
+    }
+}
+
 impl Cli {
     /// Build CopyOptions from parsed CLI flags. Last flag wins for conflicts.
     pub fn to_options(&self) -> CopyOptions {
-        let overwrite = if self.interactive {
-            OverwriteMode::Interactive
-        } else if self.force {
-            OverwriteMode::Force
-        } else {
-            OverwriteMode::NoClobber
-        };
+        let overwrite = overwrite_mode(self.force, self.interactive);
 
         let symlink_mode = if self.follow_all_symlinks {
             SymlinkMode::FollowAll
@@ -131,10 +156,30 @@ impl Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     /// Paste clipboard contents to current directory
-    /// Supports: 0 1 2, 0,1,2, 0..3, ..3
+    /// Supports: 0 1 2, 0,1,2, 0..3, ..3 (ranges are inclusive)
     Paste {
-        /// Index expressions (e.g. 0,1 0..3 ..3)
+        /// Index expressions (e.g. 0,1 0..3 ..3); ranges include both ends
         indexes: Vec<String>,
+
+        /// Force overwrite existing files
+        #[arg(short = 'f', long = "force", overrides_with = "interactive")]
+        force: bool,
+
+        /// Prompt before overwriting
+        #[arg(short = 'i', long = "interactive", overrides_with = "force")]
+        interactive: bool,
+
+        /// Show each file as it's pasted
+        #[arg(short = 'v', long = "verbose")]
+        verbose: bool,
+
+        /// Preserve timestamps, permissions, and ownership
+        #[arg(short = 'P', long = "preserve")]
+        preserve: bool,
+
+        /// Show size in human-readable format (KB, MB, GB)
+        #[arg(short = 'H', long = "human")]
+        human: bool,
     },
 
     /// List files in clipboard
@@ -152,9 +197,14 @@ pub fn bin_name() -> String {
     std::env::args_os()
         .next()
         .and_then(|arg| {
-            let name = Path::new(&arg).file_name()?.to_string_lossy().to_string();
-            let stripped = match name.get(name.len().wrapping_sub(4)..) {
-                Some(tail) if tail.eq_ignore_ascii_case(".exe") => {
+            let name = Path::new(&arg).file_name()?.to_string_lossy().into_owned();
+            let tail = name
+                .len()
+                .checked_sub(4)
+                .and_then(|start| name.get(start..));
+            let stripped = match tail {
+                // len > 4 so a bare ".exe" keeps its name.
+                Some(t) if t.eq_ignore_ascii_case(".exe") && name.len() > 4 => {
                     name[..name.len() - 4].to_string()
                 }
                 _ => name,
@@ -182,9 +232,13 @@ pub fn parse_indexes(args: &[String]) -> Result<Vec<usize>, String> {
                 let start: usize = if start_str.is_empty() {
                     0
                 } else {
-                    start_str.parse().map_err(|_| format!("invalid index: {}", start_str))?
+                    start_str
+                        .parse()
+                        .map_err(|_| format!("invalid index: {}", start_str))?
                 };
-                let end: usize = end_str.parse().map_err(|_| format!("invalid index: {}", end_str))?;
+                let end: usize = end_str
+                    .parse()
+                    .map_err(|_| format!("invalid index: {}", end_str))?;
                 if start > end {
                     return Err(format!("invalid range: {} (start is after end)", part));
                 }
@@ -194,7 +248,9 @@ pub fn parse_indexes(args: &[String]) -> Result<Vec<usize>, String> {
                 result.extend(start..=end);
             } else {
                 // Plain index.
-                let idx: usize = part.parse().map_err(|_| format!("invalid index: {}", part))?;
+                let idx: usize = part
+                    .parse()
+                    .map_err(|_| format!("invalid index: {}", part))?;
                 if idx > MAX_INDEX {
                     return Err(format!("index too large: {} (max {})", idx, MAX_INDEX));
                 }
