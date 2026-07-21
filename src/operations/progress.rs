@@ -1,3 +1,6 @@
+//! Progress rendering: byte bars, plus a smoothing thread that turns
+//! bursty kernel copy callbacks into steady motion.
+
 use indicatif::{ProgressBar, ProgressStyle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,8 +19,10 @@ pub fn byte_progress_bar(total_bytes: u64) -> ProgressBar {
     pb
 }
 
-/// Smooths irregular fcopyfile progress callbacks.
-/// The copy path reports real byte counts; a render thread moves the bar toward them.
+/// Smooths irregular `fcopyfile` progress callbacks.
+///
+/// The copy path reports real byte counts; a render thread moves the bar
+/// toward them with an exponential lerp and a short rate-based prediction.
 pub struct SmoothProgress {
     actual_pos: Arc<AtomicU64>,
     rate_bps: Arc<AtomicU64>,
@@ -38,7 +43,10 @@ const MIN_SMOOTH_SIZE: u64 = 15 * 1024 * 1024; // 15MB
 const MAX_PREDICT_AHEAD_MS: u64 = 900;
 
 impl SmoothProgress {
-    /// Wrap a ProgressBar with smoothing. Small files use direct bar updates.
+    /// Wrap a [`ProgressBar`] with smoothing.
+    ///
+    /// Returns `None` below the smoothing threshold: small files finish
+    /// before interpolation helps, so they update the bar directly.
     pub fn new(pb: &ProgressBar, total: u64) -> Option<Self> {
         if total < MIN_SMOOTH_SIZE {
             return None;
@@ -92,7 +100,6 @@ impl SmoothProgress {
                 let decay = (-LERP_RATE * dt).exp();
                 display_pos = target + (display_pos - target) * decay;
 
-                // Keep rendered progress inside this file's bounds.
                 display_pos = display_pos.max(0.0).min(total_f);
 
                 pb_clone.set_position(base + display_pos as u64);
