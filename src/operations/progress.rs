@@ -16,19 +16,6 @@ pub fn byte_progress_bar(total_bytes: u64) -> ProgressBar {
     pb
 }
 
-/// Spinner used while scanning directories.
-pub fn scan_spinner(msg: &str) -> ProgressBar {
-    let pb = ProgressBar::new_spinner();
-    pb.set_style(
-        ProgressStyle::with_template("{spinner:.green} {msg}")
-            .unwrap()
-            .tick_chars("|/-\\"),
-    );
-    pb.set_message(msg.to_string());
-    pb.enable_steady_tick(Duration::from_millis(100));
-    pb
-}
-
 /// Smooths irregular fcopyfile progress callbacks.
 /// The copy path reports real byte counts; a render thread moves the bar toward them.
 pub struct SmoothProgress {
@@ -110,7 +97,10 @@ impl SmoothProgress {
 
                 pb_clone.set_position(base + display_pos as u64);
 
-                std::thread::sleep(Duration::from_millis(TICK_MS));
+                // park_timeout instead of sleep so Drop can unpark for an
+                // immediate exit; a plain sleep would stall every file's
+                // finish by up to one tick.
+                std::thread::park_timeout(Duration::from_millis(TICK_MS));
             }
         });
 
@@ -169,8 +159,10 @@ impl SmoothProgress {
 impl Drop for SmoothProgress {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Relaxed);
-        // Join before the caller clears or replaces the bar.
+        // Join before the caller clears or replaces the bar. Unpark first so
+        // the render thread notices `done` without waiting out its tick.
         if let Some(handle) = self.render_thread.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
