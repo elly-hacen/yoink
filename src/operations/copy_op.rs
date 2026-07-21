@@ -1,3 +1,6 @@
+//! The copy engines: whole-tree and per-file CoW clones, kernel-assisted
+//! copies, manual and sparse fallbacks, and recursive directory copies.
+
 use super::progress::{SmoothProgress, byte_progress_bar};
 use super::{OverwritePlan, plan_file_op, remove_dest};
 use crate::error::CowResult;
@@ -23,10 +26,10 @@ const DISK_SPACE_SAFETY: u64 = 1024 * 1024 * 1024; // 1GB
 
 /// Result of a copy operation.
 pub struct CopyOutcome {
-    /// Bytes copied. None when the whole tree was CoW-cloned in one syscall
-    /// and the size was deliberately not computed.
+    /// Bytes copied. `None` when the whole tree was CoW-cloned in one
+    /// syscall and the size was deliberately not computed.
     pub bytes: Option<u64>,
-    /// Entries not copied: special files, or entries filtered by -x.
+    /// Entries not copied: special files, or entries filtered by `-x`.
     /// A move must not delete its source while this is non-zero.
     pub skipped: usize,
 }
@@ -39,6 +42,16 @@ struct WalkedEntry {
     permissions: Option<Permissions>,
 }
 
+/// Copy `src` — a file, directory tree, or symlink — to `dest`.
+///
+/// Picks the fastest engine available: CoW clone, kernel copy, then a
+/// manual buffered copy. Directory sources are copied recursively.
+///
+/// # Errors
+///
+/// Planning failures (missing source, refused overwrite, self-copy),
+/// permission and I/O errors, and [`YoinkError::NotEnoughSpace`] when the
+/// destination volume lacks room.
 pub fn copy_path(
     src: &Path,
     dest: &Path,
@@ -50,7 +63,7 @@ pub fn copy_path(
 }
 
 /// Copy with an already-validated destination. Move's cross-device fallback
-/// enters here so validation (and any -i prompt) runs exactly once.
+/// enters here so validation (and any `-i` prompt) runs exactly once.
 pub(crate) fn copy_with_plan(
     src: &Path,
     dest: &Path,
@@ -58,12 +71,10 @@ pub(crate) fn copy_with_plan(
     probe: &dyn FsProbe,
     opts: &CopyOptions,
 ) -> Result<CopyOutcome, YoinkError> {
-    // -v verbose: print source -> dest
     if opts.verbose {
         eprintln!("{} -> {}", src.display(), dest.display());
     }
 
-    // Symlink/hardlink modes
     if let Some(result) = link_instead_of_copy(src, dest, opts, None, None, plan) {
         return result.map(|bytes| CopyOutcome {
             bytes: Some(bytes),
@@ -71,7 +82,6 @@ pub(crate) fn copy_with_plan(
         });
     }
 
-    // Directories use the recursive copy path.
     if src.is_dir() {
         return copy_dir(src, dest, plan, probe, opts);
     }
@@ -251,8 +261,6 @@ fn copy_regular_file(
         Err(e) => return Err(YoinkError::Io(e)),
     };
 
-    // COPY OPERATION
-
     // Single-file copies own their progress bar; directory copies share one.
     let own_pb = if pb.is_none() {
         let bar = byte_progress_bar(src_size);
@@ -318,8 +326,6 @@ fn copy_regular_file(
                     src_file.seek(io::SeekFrom::Start(0))?;
                     dest_file.seek(io::SeekFrom::Start(0))?;
                     dest_file.set_len(0)?;
-                    // Rewind this file's progress before retrying with the
-                    // manual path.
                     if let Some(ref sp) = smooth {
                         sp.reset();
                     } else if let Some(bar) = active_pb {
@@ -434,7 +440,6 @@ fn sparse_copy(
 
         let chunk = &buffer[..bytes_read];
         if chunk.iter().all(|&b| b == 0) {
-            // Seek over zero-filled chunks to leave a hole.
             offset += bytes_read as u64;
             dest_file.seek(io::SeekFrom::Start(offset))?;
         } else {
@@ -688,7 +693,6 @@ fn copy_dir(
                 }
                 preserve_times(&dir_file, &dir_meta)?;
             } else if let Some(perms) = &entry.permissions {
-                // Permissions were captured during the walk.
                 fs::set_permissions(&target, perms.clone())?;
             }
         }
