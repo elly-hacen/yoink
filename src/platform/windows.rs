@@ -1,3 +1,5 @@
+//! Windows probe: CoW via ReFS block cloning (not yet implemented).
+
 use super::{FsInfo, FsProbe};
 use crate::error::{CowError, CowResult, YoinkError};
 use std::collections::HashMap;
