@@ -62,11 +62,17 @@ impl Default for CopyOptions {
 
 impl CopyOptions {
     /// Prompt before overwrite. Only exact "y" or "yes" confirms.
-    pub fn confirm_overwrite(&self, path: &Path) -> bool {
+    /// The prompt must say what really happens: replacing a directory
+    /// deletes its whole tree, not just one file.
+    pub fn confirm_overwrite(&self, path: &Path, is_dir: bool) -> bool {
         if self.overwrite != OverwriteMode::Interactive {
             return self.overwrite == OverwriteMode::Force;
         }
-        eprint!("overwrite {}? (y/n) ", path.display());
+        if is_dir {
+            eprint!("recursively replace directory {}? (y/n) ", path.display());
+        } else {
+            eprint!("overwrite {}? (y/n) ", path.display());
+        }
         io::stderr().flush().ok();
         let mut input = String::new();
         if io::stdin().read_line(&mut input).is_ok() {
