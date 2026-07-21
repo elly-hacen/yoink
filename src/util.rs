@@ -1,7 +1,9 @@
+//! Small shared helpers: path fallbacks, size formatting, fatal exits.
+
 use std::fmt::Display;
 use std::path::Path;
 
-/// Return the parent path, using "." for bare filenames.
+/// Return the parent path, using `.` for bare filenames.
 pub fn parent_or_cwd(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -9,7 +11,17 @@ pub fn parent_or_cwd(path: &Path) -> &Path {
     }
 }
 
-/// "N bytes", or a human-readable unit like "1.5 MB" when `human` (-H) is set.
+/// Format a byte count as `N bytes`, or as a human-readable unit when
+/// `human` (`-H`) is set.
+///
+/// # Examples
+///
+/// ```
+/// use yoink::util::format_size;
+///
+/// assert_eq!(format_size(2048, false), "2048 bytes");
+/// assert_eq!(format_size(2048, true), "2.0 KB");
+/// ```
 pub fn format_size(bytes: u64, human: bool) -> String {
     if human {
         human_size(bytes)
@@ -37,6 +49,7 @@ fn human_size(bytes: u64) -> String {
     format!("{:.1} {}", size, UNITS[exp])
 }
 
+/// Print `msg` to stderr behind an `Error:` prefix and exit with status 1.
 pub fn die(msg: impl Display) -> ! {
     eprintln!("Error: {}", msg);
     std::process::exit(1);
