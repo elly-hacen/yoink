@@ -1,3 +1,6 @@
+//! macOS implementation: `clonefile` CoW clones with per-device negative
+//! caching, and `fcopyfile` kernel copies with progress callbacks.
+
 use super::{FsInfo, FsProbe};
 use crate::error::{CowError, CowResult, NotAttemptedReason, YoinkError};
 use crate::util::parent_or_cwd;
@@ -13,12 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::{fs::File, io, os::unix::io::AsRawFd};
 
-// clonefile FFI
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     unsafe fn clonefile(src: *const c_char, dest: *const c_char, flags: c_int) -> c_int;
 
-    // fcopyfile API
     unsafe fn copyfile_state_alloc() -> *mut c_void;
     unsafe fn copyfile_state_free(state: *mut c_void) -> c_int;
     unsafe fn copyfile_state_set(state: *mut c_void, flag: u32, value: *const c_void) -> c_int;
@@ -26,9 +27,10 @@ unsafe extern "C" {
     unsafe fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, flags: u32) -> c_int;
 }
 
-// MacOsProbe
+/// [`FsProbe`] backed by `clonefile`, with per-device negative caching so a
+/// filesystem that refused once is not retried for every file.
 pub struct MacOsProbe {
-    /// Negative-only cache: maps dev_id -> CowError for failed devices.
+    /// Negative-only cache: maps `dev_id` to the `CowError` that device hit.
     cow_cache: RwLock<HashMap<u64, CowError>>,
     fs_cache: RwLock<HashMap<PathBuf, FsInfo>>,
 }
@@ -142,7 +144,6 @@ const COPYFILE_ERR: c_int = 3;
 const COPYFILE_CONTINUE: c_int = 0;
 const COPYFILE_QUIT: c_int = 2;
 
-// fcopyfile state wrapper.
 struct CopyfileStateGuard(*mut c_void);
 impl Drop for CopyfileStateGuard {
     fn drop(&mut self) {
@@ -157,7 +158,15 @@ struct KernelCopyCtx<'a> {
     last_reported: u64,                  // Last cumulative count returned by copyfile_state_get.
 }
 
-/// fcopyfile progress callback. Converts kernel cumulative bytes into deltas.
+/// `fcopyfile` progress callback. Converts kernel cumulative bytes into
+/// deltas for the Rust closure.
+///
+/// # Safety
+///
+/// Must only be invoked by `fcopyfile` with the state registered in
+/// [`kernel_copy`]: `ctx` must be null or point to a live `KernelCopyCtx`,
+/// and `state` must be the copyfile state this callback was set on. Panics
+/// from the closure are caught so nothing unwinds across the C boundary.
 unsafe extern "C" fn fcopy_progress_callback(
     what: c_int,
     stage: c_int,
@@ -199,6 +208,8 @@ unsafe extern "C" fn fcopy_progress_callback(
     COPYFILE_CONTINUE
 }
 
+/// The macOS `fcopyfile` engine; see [`crate::platform::kernel_copy`] for
+/// the cross-platform contract.
 pub fn kernel_copy(
     src: &File,
     dest: &File,
