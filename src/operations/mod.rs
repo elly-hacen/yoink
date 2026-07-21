@@ -1,18 +1,28 @@
-use crate::options::{CopyOptions, OverwriteMode};
 use crate::YoinkError;
-use progress::scan_spinner;
+use crate::options::{CopyOptions, OverwriteMode};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use walkdir::WalkDir;
 
 pub mod copy_op;
 pub mod move_op;
 pub mod progress;
 
+/// What to do about an existing destination. Decided during validation but
+/// executed by the operation at the latest safe moment (after the source is
+/// open and verified), so a failed operation cannot destroy the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverwritePlan {
+    /// Nothing exists at the destination path.
+    Fresh,
+    /// Something exists and the overwrite mode allows replacing it. The
+    /// operation must call `remove_dest` before creating the destination.
+    RemoveFirst,
+}
+
 /// Remove a destination path (file, directory, or symlink).
-fn remove_dest(dest: &Path) -> Result<(), YoinkError> {
+pub(crate) fn remove_dest(dest: &Path) -> Result<(), YoinkError> {
     // A symlink to a directory should be removed as a link, not as the
     // target directory.
     if dest.symlink_metadata()?.is_dir() {
@@ -24,12 +34,13 @@ fn remove_dest(dest: &Path) -> Result<(), YoinkError> {
 }
 
 /// Shared validation for both copy and move operations.
-/// Returns (resolved_dest, parent_dir) on success.
-pub fn validate_file_op(
+/// Returns (resolved_dest, overwrite_plan) on success. Never mutates the
+/// destination itself; removal is the operation's job (see OverwritePlan).
+pub fn plan_file_op(
     src: &Path,
     dest: &Path,
     opts: &CopyOptions,
-) -> Result<(PathBuf, PathBuf), YoinkError> {
+) -> Result<(PathBuf, OverwritePlan), YoinkError> {
     // Use symlink_metadata so broken symlinks are still valid source entries.
     // Permission failures are not the same as "not found".
     if let Err(e) = src.symlink_metadata() {
@@ -47,21 +58,23 @@ pub fn validate_file_op(
 
     // With --no-deref, replace the destination symlink itself.
     let no_deref_link = opts.no_follow_target
-        && dest.symlink_metadata().map(|m| m.is_symlink()).unwrap_or(false);
+        && dest
+            .symlink_metadata()
+            .map(|m| m.is_symlink())
+            .unwrap_or(false);
 
-    // A trailing separator or existing directory means copy into that directory.
-    // With force, a file source can replace an existing directory target.
+    // A trailing separator or existing directory means copy into that
+    // directory. This holds under force too: replacing a whole directory
+    // with a file is refused below, matching cp.
     let dest_is_dir = dest.is_dir();
-    let explicit_slash = explicit_dir_intent(dest);
-    let has_slash = !no_deref_link
-        && (explicit_slash
-            || (dest_is_dir && !(opts.overwrite == OverwriteMode::Force && !src.is_dir())));
+    let explicit_slash = has_explicit_dir_intent(dest);
+    let has_slash = !no_deref_link && (explicit_slash || dest_is_dir);
 
     let dest = if has_slash {
         // Do not create the directory here. Validation below handles parents
         // after all path checks.
         let filename = src.file_name().ok_or(YoinkError::InvalidPath {
-            path: src.to_string_lossy().to_string(),
+            path: src.to_path_buf(),
         })?;
         dest.join(filename)
     } else {
@@ -90,14 +103,13 @@ pub fn validate_file_op(
     }
 
     // Force-replacing an existing directory would delete a source nested inside it.
-    if dest.is_dir() {
-        if let Ok(abs_dest) = fs::canonicalize(&dest) {
-            if canonicalize_lenient(src).starts_with(&abs_dest) {
-                return Err(YoinkError::SourceIsDestination {
-                    path: src.to_path_buf(),
-                });
-            }
-        }
+    if dest.is_dir()
+        && let Ok(abs_dest) = fs::canonicalize(&dest)
+        && canonicalize_lenient(src).starts_with(&abs_dest)
+    {
+        return Err(YoinkError::SourceIsDestination {
+            path: src.to_path_buf(),
+        });
     }
 
     // 2. Resolve dest parent
@@ -120,7 +132,11 @@ pub fn validate_file_op(
     }
 
     // Use symlink_metadata so dangling symlinks still count as existing destinations.
-    if dest.symlink_metadata().is_ok() {
+    let mut plan = OverwritePlan::Fresh;
+    if let Ok(dest_meta) = dest.symlink_metadata() {
+        // is_dir is true only for a real directory at the final path; a
+        // symlink to a directory reports as a symlink and is replaced as one.
+        let dest_entry_is_dir = dest_meta.is_dir();
         match opts.overwrite {
             OverwriteMode::NoClobber => {
                 return Err(YoinkError::DestinationExists {
@@ -128,52 +144,33 @@ pub fn validate_file_op(
                     dest: dest.clone(),
                 });
             }
-            OverwriteMode::Force => {
-                remove_dest(&dest)?;
-            }
-            OverwriteMode::Interactive => {
-                if opts.confirm_overwrite(&dest) {
-                    remove_dest(&dest)?;
-                } else {
+            OverwriteMode::Force | OverwriteMode::Interactive => {
+                // cp semantics: never replace a directory with a non-directory
+                // or a regular file with a directory. Symlink destinations
+                // stay replaceable as links.
+                if dest_entry_is_dir && !src.is_dir() {
+                    return Err(YoinkError::OverwriteDirWithNonDir {
+                        src: src.to_path_buf(),
+                        dest: dest.clone(),
+                    });
+                }
+                if dest_meta.is_file() && src.is_dir() {
+                    return Err(YoinkError::OverwriteNonDirWithDir {
+                        src: src.to_path_buf(),
+                        dest: dest.clone(),
+                    });
+                }
+                if opts.overwrite == OverwriteMode::Interactive
+                    && !opts.confirm_overwrite(&dest, dest_entry_is_dir)
+                {
                     return Err(YoinkError::Cancelled);
                 }
+                plan = OverwritePlan::RemoveFirst;
             }
         }
     }
 
-    Ok((dest, parent))
-}
-
-/// Walk a directory and sum all file sizes, showing a spinner.
-pub fn scan_dir_size(dir: &Path) -> Result<u64, YoinkError> {
-    let dir_name = dir
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    let spinner = scan_spinner(&format!("Scanning {}...", dir_name));
-    let mut total: u64 = 0;
-    let mut file_count: u64 = 0;
-    for entry in WalkDir::new(dir) {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => {
-                // Clear the spinner before printing the walk error.
-                spinner.finish_and_clear();
-                return Err(e.into());
-            }
-        };
-        if entry.file_type().is_file() {
-            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            file_count += 1;
-            if file_count % 10_000 == 0 {
-                spinner.set_message(format!("Scanning {}... {} files", dir_name, file_count));
-            }
-        }
-    }
-    spinner.finish_and_clear();
-    Ok(total)
+    Ok((dest, plan))
 }
 
 /// Like fs::canonicalize, but works for paths that do not exist yet.
@@ -199,14 +196,15 @@ fn canonicalize_lenient(path: &Path) -> PathBuf {
 
 /// True when the user wrote a trailing separator, for example "dest/".
 /// That means directory intent even when the path is missing.
-pub fn explicit_dir_intent(path: &Path) -> bool {
-    // Use is_separator so Windows accepts "/" too.
-    path.as_os_str()
-        .to_string_lossy()
-        .chars()
-        .last()
-        .map(std::path::is_separator)
-        .unwrap_or(false)
+pub fn has_explicit_dir_intent(path: &Path) -> bool {
+    // Separators are ASCII in every OsStr encoding, so the last byte is
+    // enough; no lossy String of the whole path needed.
+    match path.as_os_str().as_encoded_bytes().last() {
+        Some(b'/') => true,
+        #[cfg(windows)]
+        Some(b'\\') => true,
+        _ => false,
+    }
 }
 
 fn resolve_dest_parent(dest: &Path) -> Result<PathBuf, YoinkError> {
@@ -214,7 +212,7 @@ fn resolve_dest_parent(dest: &Path) -> Result<PathBuf, YoinkError> {
         Some(p) if p.as_os_str().is_empty() => Ok(PathBuf::from(".")),
         Some(p) => Ok(p.to_path_buf()),
         None => Err(YoinkError::InvalidPath {
-            path: dest.to_string_lossy().to_string(),
+            path: dest.to_path_buf(),
         }),
     }
 }
