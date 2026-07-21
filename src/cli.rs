@@ -1,7 +1,11 @@
+//! Command-line surface: flag parsing, subcommands, index expressions, and
+//! the `argv[0]` alias detection that makes `yx` mean move.
+
 use crate::options::{CopyOptions, OverwriteMode, SymlinkMode};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
+/// Top-level CLI: bare paths stage to the clipboard, `-d` copies or moves.
 #[derive(Parser)]
 #[command(
     name = "yoink",
@@ -80,10 +84,12 @@ pub struct Cli {
     #[arg(short = 'L', long = "follow", overrides_with = "follow_cli_symlinks")]
     pub follow_all_symlinks: bool,
 
+    /// Clipboard subcommand, when one was given instead of file arguments.
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
 
+/// Resolve the `-f`/`-i` pair into one [`OverwriteMode`]; interactive wins.
 fn overwrite_mode(force: bool, interactive: bool) -> OverwriteMode {
     if interactive {
         OverwriteMode::Interactive
@@ -153,6 +159,7 @@ impl Cli {
     }
 }
 
+/// Clipboard subcommands; they conflict with the positional file arguments.
 #[derive(Subcommand)]
 pub enum Commands {
     /// Paste clipboard contents to current directory
@@ -189,11 +196,12 @@ pub enum Commands {
     Clear,
 }
 
+/// The executable name from `argv[0]`, with a trailing `.exe` stripped.
+///
+/// The full file name is matched rather than `file_stem`: an alias like
+/// `yx.backup` must not behave as `yx`. Non-UTF-8 names convert lossily
+/// instead of panicking; a missing `argv[0]` falls back to `yoink`.
 pub fn bin_name() -> String {
-    // Use args_os so a non-UTF8 argv[0] cannot panic.
-    // Match the real executable name. file_stem("yx.backup") returns "yx",
-    // which would make the copy alias behave like the move alias.
-    // Strip only ".exe" for Windows aliases.
     std::env::args_os()
         .next()
         .and_then(|arg| {
@@ -217,8 +225,24 @@ pub fn bin_name() -> String {
 // Keep range expressions from allocating huge vectors.
 const MAX_INDEX: usize = 10_000;
 
-/// Parse index expressions into a flat Vec<usize>
-/// Supports: "0" "1,2,3" "0..3" "..3"
+/// Parse clipboard index expressions into a flat list.
+///
+/// Accepts plain indexes (`0`), comma lists (`1,2,3`), and inclusive
+/// ranges with an optional start (`0..3`, `..3`).
+///
+/// # Errors
+///
+/// Returns a user-facing message when a part is not a number, a range is
+/// inverted, or the expansion would exceed `MAX_INDEX` entries.
+///
+/// # Examples
+///
+/// ```
+/// use yoink::cli::parse_indexes;
+///
+/// let indexes = parse_indexes(&["0,2".to_string(), "4..6".to_string()]).unwrap();
+/// assert_eq!(indexes, vec![0, 2, 4, 5, 6]);
+/// ```
 pub fn parse_indexes(args: &[String]) -> Result<Vec<usize>, String> {
     let mut result = Vec::new();
     for arg in args {
@@ -227,7 +251,6 @@ pub fn parse_indexes(args: &[String]) -> Result<Vec<usize>, String> {
             if part.is_empty() {
                 continue;
             }
-            // "0..3" has an explicit start. "..3" starts at 0.
             if let Some((start_str, end_str)) = part.split_once("..") {
                 let start: usize = if start_str.is_empty() {
                     0
@@ -247,7 +270,6 @@ pub fn parse_indexes(args: &[String]) -> Result<Vec<usize>, String> {
                 }
                 result.extend(start..=end);
             } else {
-                // Plain index.
                 let idx: usize = part
                     .parse()
                     .map_err(|_| format!("invalid index: {}", part))?;
