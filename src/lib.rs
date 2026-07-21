@@ -7,7 +7,7 @@ pub mod platform;
 pub mod util;
 
 pub use error::YoinkError;
-pub use operations::copy_op::copy_file;
-pub use operations::move_op::move_file;
+pub use operations::copy_op::{CopyOutcome, copy_path};
+pub use operations::move_op::move_path;
 pub use options::CopyOptions;
 pub use platform::{FsInfo, FsProbe, create_probe};
