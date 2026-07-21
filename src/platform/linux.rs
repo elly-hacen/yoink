@@ -17,11 +17,11 @@ impl LinuxProbe {
 }
 
 impl FsProbe for LinuxProbe {
-    fn detect(&self, _path: &Path) -> Result<FsInfo, YoinkError> {
-        todo!("Linux detect — Phase A")
+    fn fs_info(&self, _path: &Path) -> Result<FsInfo, YoinkError> {
+        todo!("Linux fs_info — Phase A")
     }
 
-    fn cow_attempt(&self, _src: &Path, _dest: &Path) -> CowResult {
-        todo!("Linux cow_attempt — Phase A")
+    fn try_cow_clone(&self, _src: &Path, _dest: &Path) -> CowResult {
+        todo!("Linux try_cow_clone — Phase A")
     }
 }
