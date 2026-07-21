@@ -1,3 +1,6 @@
+//! CLI entry point: subcommand dispatch, outcome reporting, and process
+//! exit codes. All printing to the user happens here or in `clipboard`.
+
 use clap::Parser;
 use std::path::Path;
 use yoink::cli::{self, Cli, Commands};
@@ -57,7 +60,6 @@ fn main() {
     let force_move = name == "yx";
     let cli = Cli::parse();
 
-    // Subcommands take priority
     if let Some(command) = cli.command {
         match command {
             Commands::Paste {
@@ -98,7 +100,6 @@ fn main() {
         return;
     }
 
-    // File operations
     if cli.src.is_empty() {
         die("no source files provided. Use --help for usage.");
     }
