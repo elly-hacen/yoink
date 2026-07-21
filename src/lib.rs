@@ -1,3 +1,11 @@
+//! # yoink
+//!
+//! Smarter, faster `cp` and `mv` with CoW cloning and a file clipboard.
+//!
+//! One binary (`yoink`) with two symlink aliases: `yy` copies, `yx` moves.
+//! The library layer exposes the copy and move engines ([`copy_path`],
+//! [`move_path`]) plus the clipboard that backs the stage/paste workflow.
+
 pub mod cli;
 pub mod clipboard;
 pub mod error;
